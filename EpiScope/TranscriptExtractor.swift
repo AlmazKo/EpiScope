@@ -12,9 +12,12 @@ nonisolated enum TranscriptExtractor {
 
     // Writes one packet file. Returns false when the transcript can't be
     // located (the session row still exists but the jsonl is gone).
+    // With `range` set the conversation is clipped to it, so an interval run
+    // can't quote (and then report) work from outside its window.
     @discardableResult
     static func buildPacket(for entry: SessionIndexEntry, to url: URL,
-                            maxBytes: Int = 150_000) -> Bool {
+                            maxBytes: Int = 150_000,
+                            range: ClosedRange<Date>? = nil) -> Bool {
         guard let transcript = SessionIndexer.transcriptURL(for: entry),
               FileManager.default.fileExists(atPath: transcript.path) else { return false }
 
@@ -23,7 +26,8 @@ nonisolated enum TranscriptExtractor {
             md += toolActivitySection(transcript: transcript)
         }
         md += conversationSection(entry: entry, transcript: transcript,
-                                  budget: max(20_000, maxBytes - md.utf8.count))
+                                  budget: max(20_000, maxBytes - md.utf8.count),
+                                  range: range)
         return (try? md.write(to: url, atomically: true, encoding: .utf8)) != nil
     }
 
@@ -167,7 +171,7 @@ nonisolated enum TranscriptExtractor {
     // MARK: - Conversation
 
     private static func conversationSection(entry: SessionIndexEntry, transcript: URL,
-                                            budget: Int) -> String {
+                                            budget: Int, range: ClosedRange<Date>?) -> String {
         // A single pasted log can dwarf the whole budget — cap each message
         // before the head/tail split so one giant paste can't eat the packet.
         let perMessageCap = 20_000
@@ -177,6 +181,12 @@ nonisolated enum TranscriptExtractor {
         var rendered: [String] = []
         _ = SessionIndexer.indexableMessages(provider: entry.provider,
                                              at: transcript, fromOffset: 0) { role, ts, text in
+            // An interval packet holds only what happened inside it. An undated
+            // message can't prove it belongs, so it stays out with the rest —
+            // the raw transcript keeps everything for grep.
+            if let range {
+                guard let ts, range.contains(ts) else { return }
+            }
             var body = text
             if body.utf8.count > perMessageCap {
                 body = String(body.prefix(perMessageCap)) + "\n[… message truncated …]"
@@ -186,6 +196,15 @@ nonisolated enum TranscriptExtractor {
         }
 
         var out = "## Conversation\n\n"
+        if let range {
+            let f = DateFormatter()
+            f.dateFormat = "yyyy-MM-dd HH:mm"
+            out = "## Conversation (clipped to \(f.string(from: range.lowerBound)) – "
+                + "\(f.string(from: range.upperBound)); stats above are lifetime)\n\n"
+            if rendered.isEmpty {
+                return out + "(no messages inside the interval)\n"
+            }
+        }
         let total = rendered.reduce(0) { $0 + $1.utf8.count }
         if total <= budget {
             return out + rendered.joined(separator: "\n")
@@ -257,14 +276,15 @@ nonisolated enum TranscriptExtractor {
 
     @discardableResult
     static func buildCatalog(entries: [SessionIndexEntry], to url: URL,
-                             since: Date? = nil) -> Bool {
+                             since: Date? = nil, until: Date? = nil) -> Bool {
         let day = DateFormatter()
         day.dateFormat = "yyyy-MM-dd"
         let (waits, idles) = loadPermWaits()
 
         // Attribute metrics to the interval when `since` is set: a long-open
         // session contributes only the tokens/lines/turns it spent inside the
-        // window, not its whole life. Sessions with no in-window work drop out.
+        // window (its upper edge is `until`, or now), not its whole life.
+        // Sessions with no in-window work drop out.
         var rows: [MetricRow] = []
         // Sessions we can only quote whole, because their provider has no
         // per-interval fold. Counted so the totals below can stay interval-only.
@@ -276,13 +296,14 @@ nonisolated enum TranscriptExtractor {
                 turns: e.turns, userMsgs: e.userMessageCount, lastActivity: e.lastActivity,
                 periodSec: e.startedAt.map { e.lastActivity.timeIntervalSince($0) }, windowed: false)
             guard let since else { rows.append(lifetimeRow); continue }
-            if let w = windowedStats(for: e, since: since) {
+            if let w = windowedStats(for: e, since: since, until: until) {
                 rows.append(MetricRow(
                     e: e, cost: w.cost, input: w.input, cacheRead: w.cacheRead,
                     added: w.linesAdded, removed: w.linesRemoved,
                     turns: w.turns, userMsgs: w.userMsgs, lastActivity: w.last,
                     periodSec: w.last.timeIntervalSince(w.first), windowed: true))
             } else if !e.provider.supportsWindowedStats, e.lastActivity >= since,
+                      until.map({ (e.startedAt ?? e.lastActivity) <= $0 }) ?? true,
                       !e.cwd.isEmpty {
                 // The cwd test drops a stub whose deep scan has not run yet:
                 // it has no project and zeroed totals, and its freshness makes
@@ -382,11 +403,12 @@ nonisolated enum TranscriptExtractor {
             .write(to: url, atomically: true, encoding: .utf8)) != nil
     }
 
-    // Work done inside [since, now] for one Claude session: sums usage / lines /
-    // turns from transcript records timestamped in the window (assistant dedup
-    // by requestId, lines from structuredPatch — mirrors SessionIndex.foldUsage
-    // but time-filtered). nil if the session had no activity in the window or
-    // isn't a Claude transcript. Cost uses the entry's model pricing.
+    // Work done inside [since, until ?? now] for one Claude session: sums
+    // usage / lines / turns from transcript records timestamped in the window
+    // (assistant dedup by requestId, lines from structuredPatch — mirrors
+    // SessionIndex.foldUsage but time-filtered). nil if the session had no
+    // activity in the window or isn't a Claude transcript. Cost uses the
+    // entry's model pricing.
     struct WindowStats {
         var cost: Double
         var input: Int64, cacheRead: Int64
@@ -395,7 +417,8 @@ nonisolated enum TranscriptExtractor {
         var first: Date, last: Date
     }
 
-    static func windowedStats(for entry: SessionIndexEntry, since: Date) -> WindowStats? {
+    static func windowedStats(for entry: SessionIndexEntry, since: Date,
+                              until: Date? = nil) -> WindowStats? {
         guard entry.provider.supportsWindowedStats,
               let url = SessionIndexer.transcriptURL(for: entry) else { return nil }
         struct Rec: Decodable {
@@ -431,7 +454,7 @@ nonisolated enum TranscriptExtractor {
             guard let rec = try? dec.decode(Rec.self, from: line),
                   let ts = rec.timestamp,
                   let when = isoFrac.date(from: ts) ?? iso.date(from: ts),
-                  when >= since else { return }
+                  when >= since, until.map({ when <= $0 }) ?? true else { return }
             if first == nil || when < first! { first = when }
             if last == nil || when > last! { last = when }
             switch rec.type {

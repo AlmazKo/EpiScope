@@ -6,11 +6,6 @@
 	objectVersion = 77;
 	objects = {
 
-/* Begin PBXFileReference section */
-		11DDA26B2FACC23E00AC89FE /* EpiScope.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = EpiScope.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		A10000000000000000000001 /* EpiScopeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = EpiScopeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
-/* End PBXFileReference section */
-
 /* Begin PBXContainerItemProxy section */
 		A10000000000000000000008 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -20,6 +15,11 @@
 			remoteInfo = EpiScope;
 		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		11DDA26B2FACC23E00AC89FE /* EpiScope.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = EpiScope.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000001 /* EpiScopeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = EpiScopeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		11DDA26D2FACC23E00AC89FE /* EpiScope */ = {
@@ -345,7 +345,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9;
+				MARKETING_VERSION = 0.10;
 				PRODUCT_BUNDLE_IDENTIFIER = almazko.EpiScope;
 				PRODUCT_NAME = EpiScope;
 				REGISTER_APP_GROUPS = YES;
@@ -380,7 +380,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.9;
+				MARKETING_VERSION = 0.10;
 				PRODUCT_BUNDLE_IDENTIFIER = almazko.EpiScope;
 				PRODUCT_NAME = EpiScope;
 				REGISTER_APP_GROUPS = YES;

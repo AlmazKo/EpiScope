@@ -54,11 +54,16 @@ During design we ran an *Insights Lab*: 8 single-angle variants (anomaly, cost,
 rca, taxonomy, hotspots, grade, digest, claude-md), each reusing the
 catalog+packets pipeline with its own prompt, so every analytics angle could be
 compared on the same substrate. That exploration is how the one consolidated
-`prompt-insights.md` was crystallized. The Lab, manual scope runs and the Ask
-field have all been **removed from the product** — the shipped surface is
-automatic-only. (The variant prompts still exist as user overrides under
-`~/Library/Application Support/EpiScope/prompts/lab-*.md` for offline
-experimentation via the `claude` CLI.)
+`prompt-insights.md` was crystallized. The Lab itself and its free-standing Ask
+field were **removed from the product**. (The variant prompts still exist as
+user overrides under `~/Library/Application Support/EpiScope/prompts/lab-*.md`
+for offline experimentation via the `claude` CLI.)
+
+Manual runs later returned in a narrower, scoped form: the table's *Analyze
+Sessions* dropdown ("What Was Done" / "Ask a Question…") runs the same
+pipeline over an explicit selection — picked rows, the filtered list, and the
+chart's brushed range — rather than the old unscoped Ask. Results land in the
+same reports list as the scheduled runs (see BC-08 in `business-cases.md`).
 
 ## Method guardrails
 - Deterministic / statistics first; the LLM only narrates and advises.

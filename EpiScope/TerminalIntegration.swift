@@ -18,7 +18,9 @@ enum TerminalIntegration {
     private static let bundledCCOpenPath = Bundle.main.path(forResource: "cc-open", ofType: nil)
 
     static func openSession(sessionId: String,
-                            claudeDesktopSessionId: String? = nil) {
+                            claudeDesktopSessionId: String? = nil,
+                            isCodexDesktop: Bool = false,
+                            isRemcode: Bool = false) {
         // Opening a session counts as acknowledging it — clear its Finished /
         // needs-attention state (window focus can't be detected for the Claude app).
         TerminalTracker.shared.acknowledge(sessionId: sessionId)
@@ -26,7 +28,8 @@ enum TerminalIntegration {
         if let desktop = claudeDesktopSessionId, !SessionID.isValid(desktop) { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = [sessionId] + (claudeDesktopSessionId.map { [$0] } ?? [])
+        let appRoute = isCodexDesktop ? "codex-desktop" : (isRemcode ? "remcode" : "")
+        p.arguments = [sessionId, claudeDesktopSessionId ?? "", appRoute]
         p.standardOutput = Pipe()
         p.standardError = Pipe()
         try? p.run()  // fire and forget — the script owns all fallbacks

@@ -1234,6 +1234,45 @@ narrative comes from a local headless CLI run.
 - **AND** a note names how many sessions this applies to, so the two are never added together
 - **AND** the fleet is never silently reduced to one provider
 
+### Requirement: Run an ad-hoc report over sessions picked in the table
+
+The app SHALL run the same analysis pipeline on demand over sessions the
+operator picked in the table, and SHALL save the result as a regular report in
+the same Insights list.
+
+#### Scenario: What was done for a selection
+- **GIVEN** one or more sessions are selected in the table
+- **WHEN** the operator picks `What Was Done` from the Analyze Sessions dropdown
+- **THEN** a digest report starts over exactly those sessions
+- **AND** the window switches to Insights with the run at the top of the list
+
+#### Scenario: A free-form question
+- **WHEN** the operator picks `Ask a Question…` and submits a question
+- **THEN** a question report starts over the picked sessions
+- **AND** it is answered from their catalog, packets and full-text hits
+
+#### Scenario: Nothing is selected
+- **GIVEN** no table rows are selected
+- **WHEN** the dropdown opens
+- **THEN** the scope is every session the table currently shows, filters applied
+- **AND** the dropdown's scope line names that count
+
+#### Scenario: A group header is selected
+- **GIVEN** the table is grouped by directory and a group row is selected
+- **WHEN** an ad-hoc run starts
+- **THEN** the group stands for all of its sessions
+
+#### Scenario: A brushed time range
+- **GIVEN** a range is brushed on the fleet chart
+- **WHEN** an ad-hoc run starts
+- **THEN** catalog metrics and packet conversations are clipped to that range
+- **AND** the report records the range and shows it in its header line
+
+#### Scenario: An analysis is already running
+- **GIVEN** another analysis is in flight
+- **WHEN** the operator starts an ad-hoc run
+- **THEN** the app declines with a beep and Insights shows the run in flight
+
 ### Requirement: Take the operator from the notification to the report
 
 The app SHALL take the operator from a notification to the finished report in

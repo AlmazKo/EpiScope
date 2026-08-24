@@ -16,6 +16,25 @@ nonisolated enum JSONLReader {
     // every 1 s tick, for as long as the writer keeps appending to it.
     static let maxLineBytes = 8 << 20
 
+    // Reads only the first complete record. Metadata migrations use this to
+    // refresh provider provenance without turning an additive index-format
+    // change into a full transcript rebuild.
+    static func firstLine(at url: URL, chunkSize: Int = 64 << 10) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+
+        var buffer = Data()
+        while buffer.count <= maxLineBytes,
+              let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty {
+            buffer.append(chunk)
+            if let newline = buffer.firstIndex(of: 0x0a) {
+                let line = Data(buffer[..<newline])
+                return line.isEmpty || line.count > maxLineBytes ? nil : line
+            }
+        }
+        return buffer.isEmpty || buffer.count > maxLineBytes ? nil : buffer
+    }
+
     static func stream(at url: URL, from offset: Int64 = 0,
                        chunkSize: Int = 1 << 18,
                        _ body: (Data) -> Void) -> Int64 {

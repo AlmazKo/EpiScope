@@ -89,16 +89,48 @@ enum SessionControl {
     }
 
     // Match argv structure, not an arbitrary word. Native CLIs are their own
-    // executable. Claude's npm install is the supported wrapper exception:
-    // node/bun launches a script whose argv[1] itself is named `claude`.
+    // executable. Claude's native installer exposes ~/.local/bin/claude as a
+    // symlink to a version-named executable; proc_pidpath returns that target,
+    // while argv[0] remains `claude`. Accept it only when a conventional Claude
+    // launcher resolves to the exact running executable. Claude's npm install
+    // is the other supported wrapper: node/bun launches a script whose argv[1]
+    // itself is named `claude`.
     nonisolated static func commandRuns(arguments: [String], executablePath: String,
-                                         provider: SessionProvider) -> Bool {
+                                         provider: SessionProvider,
+                                         claudeLauncherPaths: [String]? = nil) -> Bool {
         guard let program = provider.stoppableProcess else { return false }
         let executable = URL(fileURLWithPath: executablePath).lastPathComponent
         if executable == program { return true }
-        guard provider == .claude, ["node", "bun"].contains(executable),
-              arguments.count > 1 else { return false }
+        guard provider == .claude else { return false }
+
+        if arguments.first.map({ URL(fileURLWithPath: $0).lastPathComponent }) == program {
+            let running = URL(fileURLWithPath: executablePath)
+                .standardizedFileURL.resolvingSymlinksInPath().path
+            let launchers = claudeLauncherPaths ?? conventionalClaudeLaunchers()
+            if launchers.contains(where: { path in
+                let fm = FileManager.default
+                guard fm.isExecutableFile(atPath: path),
+                      ClaudeCLI.ownerOnlyWritable(path) else { return false }
+                return URL(fileURLWithPath: path)
+                    .standardizedFileURL.resolvingSymlinksInPath().path == running
+            }) {
+                return true
+            }
+        }
+
+        guard ["node", "bun"].contains(executable), arguments.count > 1 else { return false }
         return URL(fileURLWithPath: arguments[1]).lastPathComponent == program
+    }
+
+    private nonisolated static func conventionalClaudeLaunchers() -> [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return [
+            home + "/.claude/local/claude",
+            home + "/.local/bin/claude",
+            home + "/bin/claude",
+            "/opt/homebrew/bin/claude",
+            "/usr/local/bin/claude",
+        ]
     }
 
     private static func processStart(pid: Int) -> (seconds: UInt64, microseconds: UInt64)? {

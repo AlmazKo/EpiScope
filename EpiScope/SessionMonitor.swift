@@ -62,16 +62,15 @@ final class SessionMonitor {
     }
     private static var sdkCache: [String: SdkCacheEntry] = [:]
 
-    // Verdicts published by ~/dotfiles/kitty/state-daemon.sh
+    // Verdicts published by TerminalTracker
     // (cc-states.json, rewritten every tracker tick): thinking /
     // needs_permission / done / error / error_attended / idle. "done" = the
-    // turn finished and the user hasn't focused that kitty window since;
-    // "error" is an unacknowledged failed turn, while "error_attended" keeps
-    // the table's neutral Error label after its attention alarm is cleared.
+    // turn finished and the user hasn't focused its host window since;
+    // "error" is an unacknowledged failed turn; "error_attended" records that
+    // its terminal was focused so notification banners do not repeat. Both
+    // remain Error attention states in the table and menu bar.
     // All the focus / attended bookkeeping lives in the publisher; we only
-    // read its output.
-    // Keyed by sessionId (stable across pid reuse); the daemon keys
-    // its file by pid but ships session_id in every entry.
+    // read its output. Keyed by sessionId, which is stable across pid reuse.
     private(set) var kittyStates: [String: String] = [:]
     // sessionId -> hosting terminal kind ("kitty" / "iterm2" / "terminal"
     // / "ghostty" / "xterm"); absent = no known terminal. Drives the
@@ -290,8 +289,13 @@ final class SessionMonitor {
     private func refreshCodexLiveAsync() {
         guard !codexRefreshing else { return }
         codexRefreshing = true
+        // A Desktop task can resume a rollout stored under an old start-date
+        // directory. TerminalTracker already discovered every file held by the
+        // shared app-server process, so include those exact paths instead of
+        // relying only on today's directory walk.
+        let openRolloutPaths = trackedProcesses.values.compactMap(\.rolloutPath)
         codexQueue.async { [weak self] in
-            let sessions = Self.readCodexSessions()
+            let sessions = Self.readCodexSessions(openRolloutPaths: openRolloutPaths)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.codexLive = sessions
@@ -363,10 +367,17 @@ final class SessionMonitor {
         for session in codexLive { codexWaiting[session.sessionId] = session }
         for process in trackedProcesses.values where process.provider == .codex {
             let pending = codexWaiting[process.sessionId]
+            let hookWaiting = kittyStates[process.sessionId] == "needs_permission"
             let codex = SessionInfo(
                 pid: process.pid, sessionId: process.sessionId, cwd: process.cwd,
-                status: pending?.status, waitingFor: pending?.waitingFor,
-                updatedAt: pending?.updatedAt, entrypoint: "codex")
+                status: pending?.status ?? (hookWaiting ? "waiting" : process.status),
+                waitingFor: pending?.waitingFor
+                    ?? (hookWaiting ? "approve (Codex)" : nil),
+                updatedAt: pending?.updatedAt ?? process.statusUpdatedAt,
+                statusUpdatedAt: (pending == nil && !hookWaiting)
+                    ? process.statusUpdatedAt
+                    : nil,
+                entrypoint: "codex")
             live[codex.sessionId] = codex
             if codex.isWaiting { found.append(codex) }
         }
@@ -410,10 +421,11 @@ final class SessionMonitor {
         for (sid, info) in live where !info.isWaiting && !suppressedSessionIds.contains(sid) {
             if info.status == "busy" || kittyStates[sid] == "thinking" { nowBusy.insert(sid) }
         }
-        for sid in nowBusy where busySince[sid] == nil {
+        for sid in nowBusy {
             if let ts = live[sid]?.statusUpdatedAt {
-                busySince[sid] = Date(timeIntervalSince1970: TimeInterval(ts) / 1000)
-            } else {
+                let exact = Date(timeIntervalSince1970: TimeInterval(ts) / 1000)
+                if busySince[sid] != exact { busySince[sid] = exact }
+            } else if busySince[sid] == nil {
                 busySince[sid] = now
             }
         }
@@ -425,7 +437,8 @@ final class SessionMonitor {
     private func sameLiveStatus(_ a: [String: SessionInfo], _ b: [String: SessionInfo]) -> Bool {
         guard a.count == b.count else { return false }
         for (k, v) in a {
-            guard let other = b[k], other.status == v.status else { return false }
+            guard let other = b[k], other.status == v.status,
+                  other.statusUpdatedAt == v.statusUpdatedAt else { return false }
         }
         return true
     }
@@ -518,13 +531,13 @@ final class SessionMonitor {
         kill(pid_t(pid), 0) == 0 || errno == EPERM
     }
 
-    // MARK: - Codex live state (polled from the rollout files)
+    // MARK: - Codex live state (hook signals + rollout fallback)
 
-    // Codex has no session-state file or working hooks, so we read its
-    // rollout jsonl directly. A session is "waiting for approval" when
-    // its newest record is a `function_call` with no matching
-    // `function_call_output` yet (the agent paused for the user to
-    // approve a command/patch) and the file has settled.
+    // Modern Codex publishes PermissionRequest through EpiScope's managed hook.
+    // We still read rollout jsonl directly for older versions, disabled or
+    // untrusted hooks, and as a second witness when a hook is missed. A session
+    // is waiting when its newest `function_call` has no matching output and the
+    // file has settled.
     nonisolated private static let codexSessionsDir = FileManager.default.homeDirectoryForCurrentUser
         .appending(path: ".codex/sessions", directoryHint: .isDirectory)
     nonisolated private static let codexRecentWindow: TimeInterval = 10 * 60
@@ -540,7 +553,9 @@ final class SessionMonitor {
         }
     }
 
-    nonisolated private static func readCodexSessions() -> [SessionInfo] {
+    nonisolated private static func readCodexSessions(
+        openRolloutPaths: [String] = []
+    ) -> [SessionInfo] {
         let fm = FileManager.default
         let now = Date()
         // Active rollouts live in the start-date folder; today + yesterday
@@ -556,21 +571,31 @@ final class SessionMonitor {
                 .appendingPathComponent(String(format: "%02d", c.day ?? 0)))
         }
 
-        var out: [SessionInfo] = []
+        var filesByPath: [String: URL] = [:]
+        for path in openRolloutPaths {
+            guard path.contains("/.codex/sessions/"), path.hasSuffix(".jsonl") else { continue }
+            filesByPath[path] = URL(fileURLWithPath: path)
+        }
         for dir in dirs {
             guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
             for url in files where url.pathExtension == "jsonl" && url.lastPathComponent.hasPrefix("rollout-") {
-                guard let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { continue }
-                let age = now.timeIntervalSince(mtime)
-                guard age < codexRecentWindow, age >= codexSettleAge else { continue }
-                guard let cwd = codexWaitingCwd(url: url) else { continue }
-                let sid = String(url.deletingPathExtension().lastPathComponent.suffix(36))
-                out.append(SessionInfo(
-                    pid: 0, sessionId: sid, cwd: cwd,
-                    status: "waiting", waitingFor: "approve (Codex)",
-                    updatedAt: Int64(mtime.timeIntervalSince1970 * 1000),
-                    entrypoint: "codex"))
+                filesByPath[url.path] = url
             }
+        }
+
+        var out: [SessionInfo] = []
+        for url in filesByPath.values {
+            guard let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { continue }
+            let age = now.timeIntervalSince(mtime)
+            guard age < codexRecentWindow, age >= codexSettleAge else { continue }
+            guard let cwd = codexWaitingCwd(url: url) else { continue }
+            let sid = String(url.deletingPathExtension().lastPathComponent.suffix(36))
+            guard SessionID.isValid(sid) else { continue }
+            out.append(SessionInfo(
+                pid: 0, sessionId: sid, cwd: cwd,
+                status: "waiting", waitingFor: "approve (Codex)",
+                updatedAt: Int64(mtime.timeIntervalSince1970 * 1000),
+                entrypoint: "codex"))
         }
         return out
     }

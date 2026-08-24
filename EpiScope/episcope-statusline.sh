@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# episcope-statusline v1 — EpiScope Claude Code integration.
+# episcope-statusline v2 — EpiScope Claude Code integration.
 #
 # Claude Code pipes a JSON object to the status-line command on stdin.
 # It carries the real, server-side rate-limit percentages under
@@ -12,10 +12,14 @@
 # intact.
 
 INPUT=$(cat)
-mkdir -p "$HOME/.claude/state" 2>/dev/null
+STATE_DIR="$HOME/.claude/state"
+if [ "${1:-}" = "--state-dir" ] && [ -n "${2:-}" ]; then
+  STATE_DIR="$2"
+fi
+/bin/mkdir -p "$STATE_DIR" 2>/dev/null
 
-printf '%s' "$INPUT" | /usr/bin/env python3 -c '
-import json, os, sys, time
+printf '%s' "$INPUT" | /usr/bin/python3 -c '
+import json, os, sys, tempfile, time
 try:
     d = json.load(sys.stdin)
 except Exception:
@@ -34,7 +38,7 @@ five_r, seven_r = num("five_hour", "resets_at"), num("seven_day", "resets_at")
 # updates. So only refresh when this render actually had limits, keep the
 # last good value (and its timestamp) otherwise, and fill any missing
 # field from what we already stored.
-state = os.path.expanduser("~/.claude/state/cc-rate-limits.json")
+state = os.path.join(sys.argv[1], "cc-rate-limits.json")
 if five is not None or seven is not None:
     prev = {}
     try:
@@ -45,8 +49,8 @@ if five is not None or seven is not None:
     def keep(cur, key):
         return cur if cur is not None else prev.get(key)
     try:
-        tmp = state + ".tmp"
-        with open(tmp, "w") as f:
+        fd, tmp = tempfile.mkstemp(prefix=".cc-rate-limits-", dir=os.path.dirname(state))
+        with os.fdopen(fd, "w") as f:
             json.dump({"updated": time.time(),
                        "five_hour": keep(five, "five_hour"),
                        "seven_day": keep(seven, "seven_day"),
@@ -54,6 +58,10 @@ if five is not None or seven is not None:
                        "seven_day_reset": keep(seven_r, "seven_day_reset")}, f)
         os.replace(tmp, state)
     except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
         pass
 
 # Compact, useful status line: directory · model · limits.
@@ -72,4 +80,4 @@ if seven is not None:
 if lim:
     parts.append(" ".join(lim))
 sys.stdout.write("  ·  ".join(parts))
-'
+' "$STATE_DIR"

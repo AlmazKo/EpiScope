@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# cc-open <session-id> [claude-desktop-session-id] — bring the user to the terminal window or application
+# cc-open <session-id> [claude-desktop-session-id] [app-route] — bring the user to the terminal window or application
 # running that Claude Code / Codex session.
 # Falls back to opening a fresh kitty at the session's cwd when the
 # session has no terminal window. Exit 1 = session unknown, nothing done.
@@ -32,6 +32,7 @@ SID="$1"
 ok_id "$SID" || { echo "cc-open: refusing malformed session id" >&2; exit 2; }
 CLAUDE_DESKTOP_SID="${2:-}"
 [ -n "$CLAUDE_DESKTOP_SID" ] && { ok_id "$CLAUDE_DESKTOP_SID" || exit 2; }
+APP_ROUTE="${3:-}"
 
 # Claude Desktop writes Code-tab metadata under its own local_<uuid> id while
 # mirroring the transcript under the CLI id in ~/.claude. Recent builds route
@@ -78,6 +79,22 @@ EOF
 if [ -n "$CLAUDE_DESKTOP_SID" ]; then
   open_claude_desktop_session "$CLAUDE_DESKTOP_SID" && exit 0
   open -b com.anthropic.claudefordesktop 2>/dev/null && exit 0
+fi
+
+# Historical Codex Desktop tasks have no live cc-states process entry, but the
+# rollout's session_meta identifies their host durably. The app's exact-thread
+# URL works for both live and historical local tasks.
+if [ "$APP_ROUTE" = "codex-desktop" ]; then
+  open "codex://threads/$SID" 2>/dev/null && exit 0
+  open -b com.openai.codex 2>/dev/null && exit 0
+fi
+
+# Remcode sessions are ordinary sdk-cli transcripts at the provider layer, but
+# the owning app exposes an exact-session URL. EpiScope passes this route only
+# after confirming the id in Remcode's own session catalog/log.
+if [ "$APP_ROUTE" = "remcode" ]; then
+  open "remcode://session/$SID" 2>/dev/null && exit 0
+  open -b app.RemCode.mac 2>/dev/null && exit 0
 fi
 
 KITTEN="${KITTEN:-/Applications/kitty.app/Contents/MacOS/kitten}"

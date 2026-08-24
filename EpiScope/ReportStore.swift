@@ -32,6 +32,10 @@ nonisolated struct AnalysisReport: Codable, Sendable {
     var question: String?
     var scopeSessionIds: [String]
     var scopeCwd: String?
+    // The interval an ad-hoc run was clipped to (the chart's brushed range).
+    // nil for lifetime and rolling-window runs; old sidecars decode as nil.
+    var scopeStart: Date? = nil
+    var scopeEnd: Date? = nil
     var model: String
     var costUSD: Double?
     var agentSessionId: String?    // the analysis run's own session id

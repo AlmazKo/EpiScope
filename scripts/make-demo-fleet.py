@@ -28,23 +28,22 @@ DOC = os.path.expanduser("~/Library/Application Support/EpiScope/demo-fleet.json
 
 # Real project -> the name it wears in a screenshot. Anything unlisted falls
 # back to a generic slug, so a new project can never leak by being forgotten.
+#
+# The keys are the real directory names of whoever runs this, which is exactly
+# the inventory a screenshot must not publish — so the map itself stays out of
+# the repository. Put yours in the gitignored `scripts/demo-projects.local.json`
+# as a flat {"projects/real": "projects/shown"} object; without it every project
+# below falls back to the generic slug.
 PROJECTS = {
-    "projects/exchange-core": "projects/exchange-core",
-    "projects/remit": "projects/remit",
-    "projects/remit/ios/RemitApp": "projects/remit/ios/RemitApp",
-    "projects/orders-gateway": "projects/orders-gateway",
-    "projects/orders-service": "projects/orders-service",
-    "projects/orders-gateway/web": "projects/orders-gateway/web",
-    "projects/admin-console": "projects/admin-console",
-    "projects/market-tools": "projects/market-tools",
-    "projects/falcon": "projects/falcon",
-    "projects/comet": "projects/comet",
-    "projects/feed-service": "projects/feed-service",
-    "projects/quotes-bridge": "projects/quotes-bridge",
     # Kept on purpose: the product monitoring itself reads well in a screenshot.
     "projects/EpiScope": "projects/EpiScope",
     "tmp": "tmp",
 }
+
+OVERRIDES = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "demo-projects.local.json")
+if os.path.exists(OVERRIDES):
+    PROJECTS.update(json.load(open(OVERRIDES)))
 
 # Assigned by a hash of the session id, so regenerating keeps every row's title
 # stable and two runs produce the same screenshot.
