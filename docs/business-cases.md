@@ -491,6 +491,21 @@ chart.
 - **THEN** that placeholder is not presented as a session
 - **AND** it appears normally if conversation records are later appended to the rollout
 
+#### Scenario: One session id has a transcript under two project directories
+- **GIVEN** a session resumed from another working directory left its earlier
+  `<sessionId>.jsonl` behind, so the same id exists under two encoded cwds
+- **WHEN** the shallow pass discovers both files under a built-in provider root
+- **THEN** it indexes only the one with the newer modification time, settling a
+  tie by the longer file and then by path, so the choice is a property of the
+  files rather than of the order the directories happened to be listed in
+- **AND** where that file is not the one the cached entry was folded from, the
+  session is parsed from the beginning instead of continuing a cursor that
+  counts another file's bytes
+- **AND** the session appears once in the table, search, totals and Insights,
+  labelled with the cwd and counters of the transcript that won
+- **AND** the app keeps running: a repeated session id is ordinary input, not a
+  fatal condition
+
 #### Scenario: The index format changes on upgrade
 - **GIVEN** the installed version can decode the previous index but must rebuild
   newly defined fields from the transcripts

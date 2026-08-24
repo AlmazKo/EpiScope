@@ -4,6 +4,19 @@ All notable changes to EpiScope are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/); versions track the app's
 `MARKETING_VERSION` and the `vX.Y` release tags.
 
+## [Unreleased]
+
+### Fixed
+- **Crash at launch when one session id has two transcripts.** Resuming a
+  session from another working directory leaves the earlier
+  `<sessionId>.jsonl` in its old project directory, and the shallow index pass
+  then saw the same id twice — enough to trap on the first pass and take the
+  app down about a second after launch. Each session id is now resolved to a
+  single transcript while the directories are being walked, choosing the file
+  that was written last, and a session whose winning file is not the one its
+  cached counters came from is re-parsed from the beginning instead of
+  continuing another file's cursor.
+
 ## [0.10] — 2026-08-24
 
 ### Added

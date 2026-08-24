@@ -797,6 +797,276 @@ final class SchedulingAndDateTests: XCTestCase {
             [])
     }
 
+    private func transcriptsDuplicatedAcrossProjectDirs()
+        -> (older: SessionIndexEntry, newer: SessionIndexEntry) {
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        let older = SessionIndexEntry(
+            sessionId: "duplicated", cwd: "/tmp/project", provider: .claude,
+            title: nil, name: nil, model: nil,
+            transcriptPath: "/tmp/project/duplicated.jsonl",
+            userMessageCount: 1, lastGitBranch: nil,
+            fileModified: base, startedAt: base, fileSize: 10)
+        let newer = SessionIndexEntry(
+            sessionId: "duplicated", cwd: "/tmp/project-worktree", provider: .claude,
+            title: nil, name: nil, model: nil,
+            transcriptPath: "/tmp/project-worktree/duplicated.jsonl",
+            userMessageCount: 2, lastGitBranch: nil,
+            fileModified: base.addingTimeInterval(600),
+            startedAt: base.addingTimeInterval(600), fileSize: 20)
+        return (older, newer)
+    }
+
+    func testDuplicateSessionIdDoesNotTrapClearedSessionResolution() {
+        let (older, newer) = transcriptsDuplicatedAcrossProjectDirs()
+        XCTAssertEqual(SessionIndex.effectiveClearedSessionIds(in: [older, newer]), [])
+    }
+
+    private func unrelatedEntry(_ sessionId: String, age: TimeInterval) -> SessionIndexEntry {
+        SessionIndexEntry(
+            sessionId: sessionId, cwd: "/tmp/\(sessionId)", provider: .claude,
+            title: nil, name: nil, model: nil, userMessageCount: 1,
+            lastGitBranch: nil,
+            fileModified: Date(timeIntervalSince1970: 1_800_000_000 - age),
+            fileSize: 1)
+    }
+
+    func testDuplicateSessionIdCollapsesToTheTranscriptStillBeingWritten() {
+        let (older, newer) = transcriptsDuplicatedAcrossProjectDirs()
+        let first = unrelatedEntry("first", age: 400)
+        let second = unrelatedEntry("second", age: 300)
+        let third = unrelatedEntry("third", age: 200)
+
+        let deduped = SessionIndex.deduplicatedBySessionId(
+            [first, older, second, newer, third])
+
+        XCTAssertEqual(
+            deduped.map(\.sessionId), ["first", "duplicated", "second", "third"])
+        XCTAssertEqual(deduped[1].transcriptPath, newer.transcriptPath)
+        XCTAssertEqual(deduped[1].cwd, "/tmp/project-worktree")
+    }
+
+    func testDuplicateSessionIdWithEqualActivityResolvesTheSameWayInEitherOrder() {
+        var (older, newer) = transcriptsDuplicatedAcrossProjectDirs()
+        older.fileModified = newer.fileModified
+        older.fileSize = 10
+        newer.fileSize = 20
+
+        XCTAssertEqual(
+            SessionIndex.deduplicatedBySessionId([older, newer]).map(\.transcriptPath),
+            [newer.transcriptPath])
+        XCTAssertEqual(
+            SessionIndex.deduplicatedBySessionId([newer, older]).map(\.transcriptPath),
+            [newer.transcriptPath])
+    }
+
+    func testResumedSessionIsNotReportedClearedWhenOnlyOneTranscriptPredatesTheHandoff() {
+        let handoff = Date(timeIntervalSince1970: 1_800_000_000)
+        let abandoned = SessionIndexEntry(
+            sessionId: "previous", cwd: "/tmp/project-worktree", provider: .claude,
+            title: nil, name: nil, model: nil,
+            transcriptPath: "/tmp/project-worktree/previous.jsonl",
+            userMessageCount: 1, lastGitBranch: nil,
+            fileModified: handoff.addingTimeInterval(-600), fileSize: 10)
+        let resumed = SessionIndexEntry(
+            sessionId: "previous", cwd: "/tmp/project", provider: .claude,
+            title: nil, name: nil, model: nil,
+            transcriptPath: "/tmp/project/previous.jsonl",
+            userMessageCount: 5, lastGitBranch: nil,
+            fileModified: handoff.addingTimeInterval(600), fileSize: 20)
+        let continuation = SessionIndexEntry(
+            sessionId: "continuation", cwd: "/tmp/project", provider: .claude,
+            title: nil, name: nil, clearedFromSessionId: "previous", model: nil,
+            userMessageCount: 1, lastGitBranch: nil, fileModified: handoff,
+            startedAt: handoff, fileSize: 1)
+
+        XCTAssertEqual(
+            SessionIndex.effectiveClearedSessionIds(
+                in: [abandoned, resumed, continuation]),
+            [])
+    }
+
+    func testDuplicateSessionIdPrefersTheNewerRecordOverTheNewerFileModified() {
+        var (older, newer) = transcriptsDuplicatedAcrossProjectDirs()
+        older.fileModified = newer.fileModified.addingTimeInterval(3600)
+        older.lastRecordAt = newer.fileModified.addingTimeInterval(-60)
+        newer.lastRecordAt = newer.fileModified.addingTimeInterval(60)
+
+        XCTAssertEqual(
+            SessionIndex.deduplicatedBySessionId([older, newer]).map(\.transcriptPath),
+            [newer.transcriptPath])
+    }
+
+    private func candidate(
+        _ sessionId: String, _ path: String, modified: TimeInterval, size: Int64
+    ) -> SessionIndex.TranscriptCandidate {
+        SessionIndex.TranscriptCandidate(
+            sessionId: sessionId, url: URL(fileURLWithPath: path),
+            modified: Date(timeIntervalSince1970: modified), size: size)
+    }
+
+    func testTranscriptSelectionKeepsTheFileStillBeingWritten() {
+        let abandoned = candidate(
+            "session", "/projects/project-worktree/session.jsonl",
+            modified: 1_800_000_000, size: 2_309_589)
+        let live = candidate(
+            "session", "/projects/project/session.jsonl",
+            modified: 1_800_360_000, size: 4_106_222)
+
+        XCTAssertEqual(
+            SessionIndex.winningTranscripts(among: [abandoned, live]).map(\.url),
+            [live.url])
+        XCTAssertEqual(
+            SessionIndex.winningTranscripts(among: [live, abandoned]).map(\.url),
+            [live.url])
+    }
+
+    func testTranscriptSelectionBreaksAModificationTieByTheLongerFile() {
+        let short = candidate(
+            "session", "/projects/a/session.jsonl", modified: 1_800_000_000, size: 10)
+        let long = candidate(
+            "session", "/projects/b/session.jsonl", modified: 1_800_000_000, size: 20)
+
+        XCTAssertEqual(
+            SessionIndex.winningTranscripts(among: [short, long]).map(\.url), [long.url])
+        XCTAssertEqual(
+            SessionIndex.winningTranscripts(among: [long, short]).map(\.url), [long.url])
+    }
+
+    func testTranscriptSelectionIsIndependentOfDirectoryEnumerationOrder() {
+        let a = candidate(
+            "session", "/projects/a/session.jsonl", modified: 1_800_000_000, size: 10)
+        let b = candidate(
+            "session", "/projects/b/session.jsonl", modified: 1_800_000_000, size: 10)
+
+        XCTAssertEqual(
+            SessionIndex.winningTranscripts(among: [a, b]).map(\.url),
+            SessionIndex.winningTranscripts(among: [b, a]).map(\.url))
+    }
+
+    func testTranscriptSelectionKeepsDiscoveryOrderOfDistinctSessions() {
+        let candidates = [
+            candidate("first", "/projects/a/first.jsonl", modified: 1_800_000_100, size: 1),
+            candidate("dup", "/projects/a/dup.jsonl", modified: 1_800_000_000, size: 1),
+            candidate("second", "/projects/a/second.jsonl", modified: 1_800_000_200, size: 1),
+            candidate("dup", "/projects/b/dup.jsonl", modified: 1_800_000_900, size: 9),
+            candidate("third", "/projects/a/third.jsonl", modified: 1_800_000_300, size: 1),
+        ]
+
+        XCTAssertEqual(
+            SessionIndex.winningTranscripts(among: candidates).map(\.sessionId),
+            ["first", "dup", "second", "third"])
+    }
+
+    private func cachedEntry(transcriptPath: String?) -> [String: SessionIndexEntry] {
+        ["session": SessionIndexEntry(
+            sessionId: "session", cwd: "/tmp/project", provider: .claude,
+            title: nil, name: nil, model: nil,
+            transcriptPath: transcriptPath,
+            userMessageCount: 3, lastGitBranch: nil,
+            fileModified: Date(timeIntervalSince1970: 1_800_000_000),
+            fileSize: 100, lastParsedSize: 100)]
+    }
+
+    func testCacheIsReusedForTheFileItWasFoldedFrom() {
+        let cache = cachedEntry(transcriptPath: "/projects/a/session.jsonl")
+        let winner = candidate(
+            "session", "/projects/a/session.jsonl", modified: 1_800_000_000, size: 100)
+
+        XCTAssertEqual(
+            SessionIndexer.cachedEntryFoldedFromTheSameFile(cache, as: winner)?.userMessageCount,
+            3)
+    }
+
+    func testCacheIsRefusedWhenTheWinningTranscriptIsADifferentFile() {
+        let cache = cachedEntry(transcriptPath: "/projects/a/session.jsonl")
+        let winner = candidate(
+            "session", "/projects/b/session.jsonl", modified: 1_800_360_000, size: 200)
+
+        XCTAssertNil(SessionIndexer.cachedEntryFoldedFromTheSameFile(cache, as: winner))
+    }
+
+    func testCacheWithoutARecordedTranscriptPathIsStillReused() {
+        let cache = cachedEntry(transcriptPath: nil)
+        let winner = candidate(
+            "session", "/projects/a/session.jsonl", modified: 1_800_000_000, size: 100)
+
+        XCTAssertNotNil(SessionIndexer.cachedEntryFoldedFromTheSameFile(cache, as: winner))
+    }
+
+    private func reusedEntry(
+        _ decision: SessionIndexer.ShallowCacheDecision
+    ) -> SessionIndexEntry? {
+        if case .reuse(let entry) = decision { return entry }
+        return nil
+    }
+
+    private func carriedForwardEntry(
+        _ decision: SessionIndexer.ShallowCacheDecision
+    ) -> SessionIndexEntry? {
+        if case .carryForward(let entry) = decision { return entry }
+        return nil
+    }
+
+    private func rescans(_ decision: SessionIndexer.ShallowCacheDecision) -> Bool {
+        if case .rescanFromTheStart = decision { return true }
+        return false
+    }
+
+    func testShallowPassReusesTheCacheWhenTheFileHasNotChanged() {
+        let cache = cachedEntry(transcriptPath: "/projects/a/session.jsonl")
+        let winner = candidate(
+            "session", "/projects/a/session.jsonl", modified: 1_800_000_000, size: 100)
+
+        XCTAssertEqual(
+            reusedEntry(SessionIndexer.shallowCacheDecision(for: winner, in: cache))?
+                .userMessageCount,
+            3)
+    }
+
+    func testShallowPassCarriesCountersForwardWhenTheFileOnlyGrew() {
+        let cache = cachedEntry(transcriptPath: "/projects/a/session.jsonl")
+        let winner = candidate(
+            "session", "/projects/a/session.jsonl", modified: 1_800_360_000, size: 250)
+
+        let carried = carriedForwardEntry(
+            SessionIndexer.shallowCacheDecision(for: winner, in: cache))
+
+        XCTAssertEqual(carried?.userMessageCount, 3)
+        XCTAssertEqual(carried?.fileSize, 250)
+        XCTAssertEqual(carried?.fileModified, Date(timeIntervalSince1970: 1_800_360_000))
+        XCTAssertEqual(carried?.lastParsedSize, 100)
+    }
+
+    func testShallowPassRescansWhenTheWinningTranscriptIsADifferentFile() {
+        let cache = cachedEntry(transcriptPath: "/projects/a/session.jsonl")
+        let winner = candidate(
+            "session", "/projects/b/session.jsonl", modified: 1_800_000_000, size: 100)
+
+        XCTAssertTrue(
+            rescans(SessionIndexer.shallowCacheDecision(for: winner, in: cache)))
+    }
+
+    func testShallowPassRescansASessionTheCacheHasNeverSeen() {
+        let winner = candidate(
+            "unseen", "/projects/a/unseen.jsonl", modified: 1_800_000_000, size: 100)
+
+        XCTAssertTrue(
+            rescans(SessionIndexer.shallowCacheDecision(for: winner, in: [:])))
+    }
+
+    func testShallowPassReusesTheCacheOfADesktopSessionWithoutAnAuditFile() {
+        let cache = cachedEntry(transcriptPath: "/desktop/account/ws/local_x/audit.jsonl")
+        var winner = candidate(
+            "session", "/desktop/account/ws/local_x.json",
+            modified: 1_800_000_000, size: 100)
+        winner.transcriptURL = URL(
+            fileURLWithPath: "/desktop/account/ws/local_x/audit.jsonl")
+        winner.metadataURL = URL(fileURLWithPath: "/desktop/account/ws/local_x.json")
+
+        XCTAssertNotNil(
+            reusedEntry(SessionIndexer.shallowCacheDecision(for: winner, in: cache)))
+    }
+
     func testRestartedSessionChangesItsLiveProcessBinding() {
         let old = SessionInfo(pid: 41, sessionId: "same", cwd: "/tmp/project",
                               status: nil, waitingFor: nil, updatedAt: nil,

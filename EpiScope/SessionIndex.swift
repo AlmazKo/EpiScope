@@ -413,13 +413,84 @@ nonisolated struct SessionIndex: Codable, Sendable {
             }
         }
 
-        let byId = Dictionary(uniqueKeysWithValues: entries.map { ($0.sessionId, $0) })
+        let byId = indexedBySessionId(entries)
         var result = missingHandoff.subtracting(latestHandoff.keys)
         result.formUnion(latestHandoff.compactMap { previous, handoff in
             guard let old = byId[previous] else { return previous }
             return old.lastActivity > handoff.addingTimeInterval(2) ? nil : previous
         })
         return result
+    }
+
+    nonisolated struct TranscriptCandidate: Sendable {
+        var sessionId: String
+        var url: URL
+        var modified: Date
+        var size: Int64
+        var created: Date?
+        var cwd: String = ""
+        var transcriptURL: URL?
+        var metadataURL: URL?
+
+        var transcript: URL { transcriptURL ?? url }
+    }
+
+    nonisolated private static func outranks(
+        _ candidate: TranscriptCandidate, _ incumbent: TranscriptCandidate
+    ) -> Bool {
+        (candidate.modified, candidate.size, candidate.url.path)
+            > (incumbent.modified, incumbent.size, incumbent.url.path)
+    }
+
+    nonisolated static func winningTranscripts(
+        among candidates: [TranscriptCandidate]
+    ) -> [TranscriptCandidate] {
+        var bestPerSessionId: [String: TranscriptCandidate] = [:]
+        for candidate in candidates {
+            guard let incumbent = bestPerSessionId[candidate.sessionId] else {
+                bestPerSessionId[candidate.sessionId] = candidate
+                continue
+            }
+            if outranks(candidate, incumbent) {
+                bestPerSessionId[candidate.sessionId] = candidate
+            }
+        }
+        guard bestPerSessionId.count != candidates.count else { return candidates }
+        var emitted = Set<String>()
+        return candidates.compactMap { candidate in
+            guard emitted.insert(candidate.sessionId).inserted else { return nil }
+            return bestPerSessionId[candidate.sessionId]
+        }
+    }
+
+    nonisolated private static func outranks(
+        _ candidate: SessionIndexEntry, _ incumbent: SessionIndexEntry
+    ) -> Bool {
+        (candidate.lastActivity, candidate.fileSize, candidate.transcriptPath ?? "")
+            > (incumbent.lastActivity, incumbent.fileSize, incumbent.transcriptPath ?? "")
+    }
+
+    nonisolated static func indexedBySessionId(
+        _ entries: [SessionIndexEntry]
+    ) -> [String: SessionIndexEntry] {
+        Dictionary(entries.map { ($0.sessionId, $0) }) { existing, candidate in
+            outranks(candidate, existing) ? candidate : existing
+        }
+    }
+
+    nonisolated static func deduplicatedBySessionId(
+        _ entries: [SessionIndexEntry]
+    ) -> [SessionIndexEntry] {
+        var seen = Set<String>(minimumCapacity: entries.count)
+        guard entries.contains(where: { !seen.insert($0.sessionId).inserted })
+        else { return entries }
+
+        let newestPerSessionId = indexedBySessionId(entries)
+        var emitted = Set<String>()
+        return entries.compactMap { entry in
+            guard emitted.insert(entry.sessionId).inserted else { return nil }
+            return newestPerSessionId[entry.sessionId]
+        }
     }
 
     // Hardcoded prices — refresh when Anthropic moves their pricing
@@ -881,7 +952,7 @@ final class SessionIndexer {
               let idx = try? dec.decode(SessionIndex.self, from: data) else { return }
         let loaded = Self.prepareLoadedIndex(idx)
         let localNames = SessionNameStore.shared.names
-        entries = loaded.entries.map { entry in
+        entries = SessionIndex.deduplicatedBySessionId(loaded.entries).map { entry in
             var entry = entry
             entry.localName = localNames[entry.sessionId]
             return entry
@@ -953,13 +1024,45 @@ final class SessionIndexer {
             && entry.lastParsedSize == entry.fileSize
     }
 
+    nonisolated static func cachedEntryFoldedFromTheSameFile(
+        _ cache: [String: SessionIndexEntry],
+        as candidate: SessionIndex.TranscriptCandidate
+    ) -> SessionIndexEntry? {
+        guard let entry = cache[candidate.sessionId] else { return nil }
+        guard let path = entry.transcriptPath else { return entry }
+        return path == candidate.transcript.path ? entry : nil
+    }
+
+    nonisolated enum ShallowCacheDecision {
+        case reuse(SessionIndexEntry)
+        case carryForward(SessionIndexEntry)
+        case rescanFromTheStart
+    }
+
+    nonisolated static func shallowCacheDecision(
+        for candidate: SessionIndex.TranscriptCandidate,
+        in cache: [String: SessionIndexEntry]
+    ) -> ShallowCacheDecision {
+        guard let cached = cachedEntryFoldedFromTheSameFile(cache, as: candidate)
+        else { return .rescanFromTheStart }
+
+        if isFullyCached(cached, mtime: candidate.modified, size: candidate.size) {
+            return .reuse(cached)
+        }
+        guard cached.fileSize <= candidate.size, cached.lastParsedSize == cached.fileSize
+        else { return .rescanFromTheStart }
+
+        var carried = cached
+        carried.fileSize = candidate.size
+        carried.fileModified = candidate.modified
+        return .carryForward(carried)
+    }
+
     nonisolated private static func rebuildShallow(
         cache: [SessionIndexEntry], roots: [SessionIndexRoot], localNames: [String: String],
         refreshCodexMetadata: Bool = false
     ) -> (entries: [SessionIndexEntry], stubIds: Set<String>, codexPaths: [String: URL]) {
-        let cacheBySessionId: [String: SessionIndexEntry] = Dictionary(
-            uniqueKeysWithValues: cache.map { ($0.sessionId, $0) }
-        )
+        let cacheBySessionId = SessionIndex.indexedBySessionId(cache)
         let fm = FileManager.default
         var found: [SessionIndexEntry] = []
         var stubIds: Set<String> = []
@@ -971,6 +1074,7 @@ final class SessionIndexer {
         let codexDesktop = codexDesktopCatalog()
 
         // Claude — ~/.claude/projects/<encoded-cwd>/<sessionId>.jsonl.
+        var claudeCandidates: [SessionIndex.TranscriptCandidate] = []
         if let projectDirs = try? fm.contentsOfDirectory(at: projectsDir, includingPropertiesForKeys: nil) {
             for projectDir in projectDirs {
                 let encodedCwd = projectDir.lastPathComponent
@@ -1008,52 +1112,53 @@ final class SessionIndexer {
                     dirListCache[encodedCwd] = (dirMtime ?? .distantPast, files)
                 }
                 for jsonl in files {
-                    let sessionId = jsonl.deletingPathExtension().lastPathComponent
                     guard let attrs = try? fm.attributesOfItem(atPath: jsonl.path),
                           let mtime = attrs[.modificationDate] as? Date,
                           let size = (attrs[.size] as? NSNumber)?.int64Value
                     else { continue }
-                    let createdAt = attrs[.creationDate] as? Date
-                    let cached = cacheBySessionId[sessionId]
-
-                    if let c = cached, isFullyCached(c, mtime: mtime, size: size) {
-                        // Fully cached — no parse needed at all.
-                        found.append(c)
-                        continue
-                    }
-                    if var c = cached, c.fileSize <= size, c.lastParsedSize == c.fileSize {
-                        // Partial cache hit: file only grew, and the
-                        // cursor is at the previous EOF. Carry totals
-                        // over, deepScan will fold the tail bytes only.
-                        c.fileSize = size
-                        c.fileModified = mtime
-                        found.append(c)
-                        stubIds.insert(sessionId)
-                        continue
-                    }
-                    // Fresh / unrecoverable cache → full scan from 0.
-                    found.append(SessionIndexEntry(
-                        sessionId: sessionId,
-                        cwd: cwd,
-                        provider: .claude,
-                        title: nil, name: nil, model: nil,
-                        sourceID: "builtin.claude", sourceName: "Claude Code",
-                        transcriptPath: jsonl.path,
-                        userMessageCount: 0,
-                        lastGitBranch: nil,
-                        fileModified: mtime,
-                        startedAt: createdAt,
-                        fileSize: size,
-                        lastParsedSize: 0
+                    claudeCandidates.append(SessionIndex.TranscriptCandidate(
+                        sessionId: jsonl.deletingPathExtension().lastPathComponent,
+                        url: jsonl,
+                        modified: mtime,
+                        size: size,
+                        created: attrs[.creationDate] as? Date,
+                        cwd: cwd
                     ))
-                    stubIds.insert(sessionId)
                 }
+            }
+        }
+
+        for candidate in SessionIndex.winningTranscripts(among: claudeCandidates) {
+            let sessionId = candidate.sessionId
+            switch shallowCacheDecision(for: candidate, in: cacheBySessionId) {
+            case .reuse(let cached):
+                found.append(cached)
+            case .carryForward(let carried):
+                found.append(carried)
+                stubIds.insert(sessionId)
+            case .rescanFromTheStart:
+                found.append(SessionIndexEntry(
+                    sessionId: sessionId,
+                    cwd: candidate.cwd,
+                    provider: .claude,
+                    title: nil, name: nil, model: nil,
+                    sourceID: "builtin.claude", sourceName: "Claude Code",
+                    transcriptPath: candidate.transcript.path,
+                    userMessageCount: 0,
+                    lastGitBranch: nil,
+                    fileModified: candidate.modified,
+                    startedAt: candidate.created,
+                    fileSize: candidate.size,
+                    lastParsedSize: 0
+                ))
+                stubIds.insert(sessionId)
             }
         }
 
         // Codex — cwd lives inside session_meta, so a fresh stub
         // can only show the sessionId + last activity until deepScan
         // fills the rest.
+        var codexCandidates: [SessionIndex.TranscriptCandidate] = []
         if let enumerator = fm.enumerator(at: codexSessionsDir, includingPropertiesForKeys: nil) {
             while let element = enumerator.nextObject() {
                 guard let jsonl = element as? URL,
@@ -1067,33 +1172,29 @@ final class SessionIndexer {
                 let basename = jsonl.deletingPathExtension().lastPathComponent
                 let sessionId = String(basename.suffix(36))
                 guard sessionId.count == 36 else { continue }
+                codexCandidates.append(SessionIndex.TranscriptCandidate(
+                    sessionId: sessionId, url: jsonl, modified: mtime, size: size,
+                    metadataURL: jsonl))
+            }
+        }
 
-                if var cached = cacheBySessionId[sessionId],
-                   isFullyCached(cached, mtime: mtime, size: size) {
-                    if refreshCodexMetadata {
-                        cached = refreshingCodexMetadata(in: cached, at: jsonl)
-                    }
-                    found.append(cached)
-                    continue
+        for candidate in SessionIndex.winningTranscripts(among: codexCandidates) {
+            let sessionId = candidate.sessionId
+            let jsonl = candidate.url
+            switch shallowCacheDecision(for: candidate, in: cacheBySessionId) {
+            case .reuse(var cached):
+                if refreshCodexMetadata {
+                    cached = refreshingCodexMetadata(in: cached, at: jsonl)
                 }
-                if var c = cacheBySessionId[sessionId],
-                   c.fileSize <= size, c.lastParsedSize == c.fileSize {
-                    // Partial hit: the file only grew and the cursor sits at
-                    // the previous EOF, so the deep scan can fold just the tail
-                    // onto these numbers. Carrying them also keeps the row
-                    // steady — a live session used to fall through to a zeroed
-                    // stub every pass, and since the table sorts by activity it
-                    // was always the top row blanking once a second.
-                    if refreshCodexMetadata {
-                        c = refreshingCodexMetadata(in: c, at: jsonl)
-                    }
-                    c.fileSize = size
-                    c.fileModified = mtime
-                    found.append(c)
-                    stubIds.insert(sessionId)
-                    codexPaths[sessionId] = jsonl
-                    continue
+                found.append(cached)
+            case .carryForward(var carried):
+                if refreshCodexMetadata {
+                    carried = refreshingCodexMetadata(in: carried, at: jsonl)
                 }
+                found.append(carried)
+                stubIds.insert(sessionId)
+                codexPaths[sessionId] = jsonl
+            case .rescanFromTheStart:
                 found.append(SessionIndexEntry(
                     sessionId: sessionId,
                     cwd: "",
@@ -1103,9 +1204,9 @@ final class SessionIndexer {
                     transcriptPath: jsonl.path,
                     userMessageCount: 0,
                     lastGitBranch: nil,
-                    fileModified: mtime,
+                    fileModified: candidate.modified,
                     startedAt: nil,
-                    fileSize: size
+                    fileSize: candidate.size
                 ))
                 stubIds.insert(sessionId)
                 codexPaths[sessionId] = jsonl
@@ -1117,6 +1218,7 @@ final class SessionIndexer {
         // exactly two dir levels (not the heavy per-session subtrees), and key
         // freshness off the transcript (the file that grows). The metadata URL
         // is stashed in codexPaths for deepScan to reuse.
+        var desktopCandidates: [SessionIndex.TranscriptCandidate] = []
         if let accounts = try? fm.contentsOfDirectory(at: claudeDesktopRoot, includingPropertiesForKeys: nil) {
             for account in accounts {
                 guard let workspaces = try? fm.contentsOfDirectory(at: account, includingPropertiesForKeys: nil)
@@ -1133,40 +1235,40 @@ final class SessionIndexer {
                               let mtime = attrs[.modificationDate] as? Date,
                               let size = (attrs[.size] as? NSNumber)?.int64Value
                         else { continue }
-                        if let cached = cacheBySessionId[sessionId],
-                           isFullyCached(cached, mtime: mtime, size: size) {
-                            found.append(cached)
-                            continue
-                        }
-                        if var c = cacheBySessionId[sessionId],
-                           c.fileSize <= size, c.lastParsedSize == c.fileSize {
-                            // Same partial hit as Codex above; the cursor here
-                            // counts audit.jsonl bytes.
-                            c.fileSize = size
-                            c.fileModified = mtime
-                            found.append(c)
-                            stubIds.insert(sessionId)
-                            codexPaths[sessionId] = meta
-                            continue
-                        }
-                        found.append(SessionIndexEntry(
-                            sessionId: sessionId,
-                            cwd: "",
-                            provider: .claudeDesktop,
-                            title: nil, name: nil, model: nil,
-                            sourceID: "builtin.claude-desktop",
-                            sourceName: "Claude Desktop",
-                            transcriptPath: audit.path,
-                            userMessageCount: 0,
-                            lastGitBranch: nil,
-                            fileModified: mtime,
-                            startedAt: nil,
-                            fileSize: size
-                        ))
-                        stubIds.insert(sessionId)
-                        codexPaths[sessionId] = meta
+                        desktopCandidates.append(SessionIndex.TranscriptCandidate(
+                            sessionId: sessionId, url: heavy, modified: mtime, size: size,
+                            transcriptURL: audit, metadataURL: meta))
                     }
                 }
+            }
+        }
+
+        for candidate in SessionIndex.winningTranscripts(among: desktopCandidates) {
+            let sessionId = candidate.sessionId
+            switch shallowCacheDecision(for: candidate, in: cacheBySessionId) {
+            case .reuse(let cached):
+                found.append(cached)
+            case .carryForward(let carried):
+                found.append(carried)
+                stubIds.insert(sessionId)
+                codexPaths[sessionId] = candidate.metadataURL
+            case .rescanFromTheStart:
+                found.append(SessionIndexEntry(
+                    sessionId: sessionId,
+                    cwd: "",
+                    provider: .claudeDesktop,
+                    title: nil, name: nil, model: nil,
+                    sourceID: "builtin.claude-desktop",
+                    sourceName: "Claude Desktop",
+                    transcriptPath: candidate.transcript.path,
+                    userMessageCount: 0,
+                    lastGitBranch: nil,
+                    fileModified: candidate.modified,
+                    startedAt: nil,
+                    fileSize: candidate.size
+                ))
+                stubIds.insert(sessionId)
+                codexPaths[sessionId] = candidate.metadataURL
             }
         }
 
@@ -1188,6 +1290,7 @@ final class SessionIndexer {
         for index in found.indices {
             found[index].localName = localNames[found[index].sessionId]
         }
+        found = SessionIndex.deduplicatedBySessionId(found)
         found.sort { $0.lastActivity > $1.lastActivity }
         return (found, stubIds, codexPaths)
     }
