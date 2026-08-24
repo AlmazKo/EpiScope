@@ -23,6 +23,9 @@ nonisolated enum PromptLibrary {
         .init(name: "question", title: "Fleet question",
               blurb: "A question asked of the fleet, answered from the catalog and "
                    + "full-text search hits."),
+        .init(name: "digest", title: "What was done",
+              blurb: "The table's on-demand digest: what the picked sessions "
+                   + "actually accomplished, and what they left unfinished."),
     ]
 
     static func render(_ name: String, vars: [String: String]) -> String? {

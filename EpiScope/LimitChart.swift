@@ -115,6 +115,16 @@ enum LimitChart {
     // Values are account-wide, so the newest rollout's value is current.
     private static let codexSessionsDir = FileManager.default.homeDirectoryForCurrentUser
         .appending(path: ".codex/sessions", directoryHint: .isDirectory)
+    // Resumed Desktop tasks keep their original date-folder path. The live
+    // tracker supplies those exact rollouts so a task started weeks ago can
+    // still be the freshest source of today's account-wide limits.
+    private static var codexOpenRolloutPaths: Set<String> = []
+
+    static func updateCodexOpenRolloutPaths(_ paths: Set<String>) {
+        guard paths != codexOpenRolloutPaths else { return }
+        codexOpenRolloutPaths = paths
+        refreshLimitsCache()
+    }
 
     private struct CodexTokenRec: Decodable {
         let type: String?
@@ -134,13 +144,26 @@ enum LimitChart {
         }
     }
 
-    static func codexLimits() -> RealLimits? {
+    static func codexLimits(additionalRolloutPaths: Set<String> = []) -> RealLimits? {
         let fm = FileManager.default
         let now = Date()
         let cal = Calendar.current
-        // Newest rollout across the last week+ (enough to cover the weekly
-        // window — the recorded %s stay valid until their reset).
-        var newest: (url: URL, mtime: Date)?
+        var candidates: [String: (url: URL, mtime: Date)] = [:]
+        func addCandidate(_ url: URL) {
+            guard url.pathExtension == "jsonl",
+                  let mtime = (try? url.resourceValues(
+                    forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            else { return }
+            candidates[url.path] = (url, mtime)
+        }
+
+        // Open rollouts come first conceptually: unlike a directory date, their
+        // mtime reflects a task that is actually active now.
+        for path in additionalRolloutPaths {
+            addCandidate(URL(fileURLWithPath: path))
+        }
+        // Keep the bounded recent-directory fallback for CLI sessions and the
+        // short interval before live-process discovery publishes its paths.
         for back in 0...8 {
             guard let day = cal.date(byAdding: .day, value: -back, to: now) else { continue }
             let c = cal.dateComponents([.year, .month, .day], from: day)
@@ -150,33 +173,46 @@ enum LimitChart {
                 .appendingPathComponent(String(format: "%02d", c.day ?? 0))
             guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
             for url in files where url.pathExtension == "jsonl" {
-                guard let m = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { continue }
-                if newest == nil || m > newest!.mtime { newest = (url, m) }
+                addCandidate(url)
             }
         }
-        guard let target = newest else { return nil }
+        let newestFirst = candidates.values.sorted { $0.mtime > $1.mtime }
+            .prefix(32).map(\.url)
+        return firstCodexLimits(in: newestFirst, now: now)
+    }
 
-        guard let handle = try? FileHandle(forReadingFrom: target.url) else { return nil }
-        defer { try? handle.close() }
-        guard let total = try? handle.seekToEnd(), total > 0 else { return nil }
-        let tailSize: UInt64 = 64 * 1024
-        try? handle.seek(toOffset: total > tailSize ? total - tailSize : 0)
-        guard let tail = try? handle.readToEnd() else { return nil }
+    // Try several recent files. A newly-created rollout can be newer than the
+    // account snapshot but not have emitted token_count yet; that temporary
+    // state must not hide limits available in the next valid rollout.
+    static func firstCodexLimits(in urls: [URL], now: Date = Date()) -> RealLimits? {
+        for url in urls {
+            guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
+            defer { try? handle.close() }
+            guard let total = try? handle.seekToEnd(), total > 0 else { continue }
+            let tailSize: UInt64 = 2 * 1024 * 1024
+            try? handle.seek(toOffset: total > tailSize ? total - tailSize : 0)
+            guard let tail = try? handle.readToEnd(), !tail.isEmpty else { continue }
 
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        var latest: CodexTokenRec.Payload.RL?
-        for line in tail.split(separator: 0x0a, omittingEmptySubsequences: true) {
-            guard let rec = try? decoder.decode(CodexTokenRec.self, from: Data(line)),
-                  rec.type == "event_msg", rec.payload?.type == "token_count",
-                  let rl = rec.payload?.rateLimits else { continue }
-            latest = rl
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            for line in tail.split(separator: 0x0a, omittingEmptySubsequences: true).reversed() {
+                guard let rec = try? decoder.decode(CodexTokenRec.self, from: Data(line)),
+                      rec.type == "event_msg", rec.payload?.type == "token_count",
+                      let limits = rec.payload?.rateLimits,
+                      let resolved = resolveCodexLimits(limits, now: now)
+                else { continue }
+                return resolved
+            }
         }
-        guard let latest else { return nil }
+        return nil
+    }
 
+    private static func resolveCodexLimits(
+        _ limits: CodexTokenRec.Payload.RL, now: Date
+    ) -> RealLimits? {
         var fiveHour: CodexTokenRec.Payload.RL.Win?
         var sevenDay: CodexTokenRec.Payload.RL.Win?
-        for window in [latest.primary, latest.secondary].compactMap({ $0 }) {
+        for window in [limits.primary, limits.secondary].compactMap({ $0 }) {
             switch window.windowMinutes {
             case 5 * 60: fiveHour = window
             case 7 * 24 * 60: sevenDay = window
@@ -185,10 +221,6 @@ enum LimitChart {
         }
         guard fiveHour != nil || sevenDay != nil else { return nil }
 
-        // The recorded %s are account-wide and stay valid until their window
-        // resets. If a window's reset is already in the past, it has rolled
-        // over since this rollout was written → show 0% (a fresh window), not
-        // the stale figure, and drop the expired reset.
         func current(_ pct: Double?, _ reset: Date?) -> (Double?, Date?) {
             guard let pct else { return (nil, reset) }
             if let reset, reset <= now { return (0, nil) }
@@ -212,13 +244,28 @@ enum LimitChart {
     // only on the main thread.
     nonisolated(unsafe) private static var cachedClaude: RealLimits?
     nonisolated(unsafe) private static var cachedCodex: RealLimits?
+    nonisolated(unsafe) private static var cachedCodexAt: Date = .distantPast
     nonisolated(unsafe) private static var cachedClaudeEstimate = false
     // Throttle for the heavy transcript-estimate scan (queue-confined).
     nonisolated(unsafe) private static var lastEstimate: RealLimits?
     nonisolated(unsafe) private static var lastEstimateAt: Date = .distantPast
 
     static func cachedClaudeLimits() -> RealLimits? { cachedClaude }
-    static func cachedCodexLimits() -> RealLimits? { cachedCodex }
+    static func cachedCodexLimits() -> RealLimits? {
+        guard let cachedCodex,
+              Date().timeIntervalSince(cachedCodexAt) < 8 * 24 * 3600 else { return nil }
+        // Keep a successful account snapshot across transient read misses, but
+        // roll each window to zero once its authoritative reset has passed.
+        func current(_ pct: Double?, _ reset: Date?) -> (Double?, Date?) {
+            guard let pct else { return (nil, reset) }
+            if let reset, reset <= Date() { return (0, nil) }
+            return (pct, reset)
+        }
+        let five = current(cachedCodex.fiveHour, cachedCodex.fiveHourReset)
+        let seven = current(cachedCodex.sevenDay, cachedCodex.sevenDayReset)
+        return RealLimits(fiveHour: five.0, sevenDay: seven.0,
+                          fiveHourReset: five.1, sevenDayReset: seven.1)
+    }
     // True when the cached Claude numbers are the token estimate (no real
     // status-line data) — the gauge marks them with a "~".
     static func cachedClaudeIsEstimate() -> Bool { cachedClaudeEstimate }
@@ -226,8 +273,9 @@ enum LimitChart {
     // Background refresh — nobody is looking at the result yet, so it waits for
     // the index's first pass rather than walking transcripts alongside it.
     static func refreshLimitsCache() {
+        let openCodexRollouts = codexOpenRolloutPaths
         WorkScheduler.shared.run(.init(id: "limits-cache")) {
-            let codex = codexLimits()
+            let codex = codexLimits(additionalRolloutPaths: openCodexRollouts)
             let real = realLimits()
             // Refresh the token estimate (throttled — it walks transcripts) so
             // it can fill a window the real data lacks (rolled-over or absent)
@@ -252,7 +300,13 @@ enum LimitChart {
             DispatchQueue.main.async {
                 cachedClaude = c
                 cachedClaudeEstimate = ce
-                cachedCodex = x
+                // A fresh rollout may not have emitted token_count yet, or a
+                // large tool result may briefly hide it beyond the bounded
+                // tail. Never let that read miss erase a valid prior snapshot.
+                if let x {
+                    cachedCodex = x
+                    cachedCodexAt = Date()
+                }
             }
         }
     }

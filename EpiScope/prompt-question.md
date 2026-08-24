@@ -2,6 +2,8 @@ Answer the user's question about their past Claude Code sessions.
 
 Question: {{QUESTION}}
 
+Scope: consider {{WINDOW}}.
+
 Sources:
 - Catalog of every in-scope session: {{CATALOG_PATH}} (one line per
   session: id, date, title, project, cost, raw transcript path).

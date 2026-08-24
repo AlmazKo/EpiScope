@@ -128,7 +128,8 @@ final class SearchViewController: NSViewController {
             return
         }
         let byId = Dictionary(indexer.userFacingEntries.map { ($0.sessionId, $0) }, uniquingKeysWith: { a, _ in a })
-        for hit in hits {
+        let fallbackActivity = byId.mapValues(\.lastActivity)
+        for hit in Self.sortedByRecency(hits, fallbackActivity: fallbackActivity) {
             let card = SearchResultCardView(hit: hit, entry: byId[hit.sessionId])
             let sid = hit.sessionId
             let loc = hit.locator
@@ -143,6 +144,24 @@ final class SearchViewController: NSViewController {
             card.widthAnchor.constraint(equalTo: feedStack.widthAnchor).isActive = true
         }
         updateStatus()
+    }
+
+    // Most transcript records carry their own timestamp. Older provider
+    // formats occasionally do not; use the session's last activity for those
+    // rather than pinning otherwise recent results to the bottom. Preserve the
+    // database order for equal dates so FTS rank remains the final tie-breaker.
+    nonisolated static func sortedByRecency(
+        _ hits: [MessageHit], fallbackActivity: [String: Date]
+    ) -> [MessageHit] {
+        hits.enumerated().sorted { lhs, rhs in
+            let left = lhs.element.timestamp
+                ?? fallbackActivity[lhs.element.sessionId]
+                ?? .distantPast
+            let right = rhs.element.timestamp
+                ?? fallbackActivity[rhs.element.sessionId]
+                ?? .distantPast
+            return left == right ? lhs.offset < rhs.offset : left > right
+        }.map(\.element)
     }
 
     private func clearFeed() {
@@ -247,7 +266,7 @@ final class SearchResultCardView: NSView {
         addSubview(dot)
 
         // Session context (secondary) — the message excerpt below is the focus.
-        let sessionName = entry?.name ?? entry?.displayTitle ?? String(hit.sessionId.prefix(8))
+        let sessionName = entry?.displayTitle ?? String(hit.sessionId.prefix(8))
         let folder = entry?.relativePath
         let contextText = folder.map { "\(sessionName)   ·   \($0)" } ?? sessionName
         let context = Self.label(contextText, font: .systemFont(ofSize: 11),

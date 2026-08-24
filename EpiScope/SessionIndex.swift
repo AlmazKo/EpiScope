@@ -181,6 +181,10 @@ nonisolated struct SessionIndexEntry: Codable, Equatable, Sendable {
     // is Claude's agent/runtime label and is never user-facing.
     var title: String?
     var name: String?
+    // User-owned EpiScope alias. Canonical storage lives in
+    // SessionNameStore; this snapshot lets every table/search/report consumer
+    // use the same resolved title without consulting global UI state.
+    var localName: String?
     // Used when the provider has not generated a semantic title.
     var promptPreview: String?
     // Kept for terminal-tab binding and title classification only.
@@ -205,10 +209,20 @@ nonisolated struct SessionIndexEntry: Codable, Equatable, Sendable {
     // "high" / "xhigh"). nil for Claude or when the rollout doesn't
     // record one. Displayed appended to the model name with a space.
     var effort: String?
-    // Surface a Claude session was driven from: "cli" (terminal) or
-    // "claude-desktop" (the Claude app's Code tab). nil for Codex / unknown.
-    // Same ~/.claude storage either way — this is the only distinguisher.
+    // Surface an agent session was driven from. Claude uses "cli" or
+    // "claude-desktop"; Codex Desktop rollouts are tagged "codex-desktop".
+    // The providers share their CLI transcript stores with the desktop apps,
+    // so this is the durable host distinguisher for historical sessions.
     var entrypoint: String?
+    // Codex records top-level tasks and its own helper agents in the same
+    // rollout tree. Helper rollouts carry thread_source == "subagent" and are
+    // implementation detail, not standalone tasks for the fleet UI.
+    var codexThreadSource: String?
+    var codexParentSessionId: String?
+    // Codex Desktop can create a task without assigning a project. It still
+    // gives the rollout a scratch cwd such as Documents/Codex/<date>/d; retain
+    // that exact cwd for Path/opening, but don't present "d" as a project.
+    var isProjectlessCodexDesktop: Bool = false
     // Provider-owned id used to address this session inside its desktop app.
     // Claude's local-agent metadata is indexed by local_<uuid>, while the
     // claude://code route expects its sibling cliSessionId.
@@ -218,12 +232,24 @@ nonisolated struct SessionIndexEntry: Codable, Equatable, Sendable {
     var sourceID: String = "builtin.claude"
     var sourceName: String = "Claude Code"
     var isExternalSource: Bool = false
-    // Custom sources are parsed from their durable local snapshot, never from
-    // the unreliable mount. Built-in entries can still reconstruct this path.
+    // Exact path observed during discovery. Custom sources use their durable
+    // local snapshot; built-in Claude entries also retain it because Claude's
+    // encoded project-directory name is lossy for worktree paths such as
+    // `/.claude/` → `--claude-`.
     var transcriptPath: String?
     // True when this session is running in / belongs to the Claude desktop
     // app (its Code tab, or the local-agent-mode/Cowork sandbox).
     var isClaudeDesktop: Bool { provider == .claudeDesktop || entrypoint == "claude-desktop" }
+    var isCodexDesktop: Bool { provider == .codex && entrypoint == "codex-desktop" }
+    // Remcode uses Claude's generic sdk-cli transcript shape, so its own local
+    // catalog supplies the missing durable app provenance.
+    var isRemcodeSession: Bool {
+        provider == .claude && entrypoint == "sdk-cli"
+            && RemcodeSessionCatalog.contains(sessionId: sessionId)
+    }
+    var isInternalCodexSubagent: Bool {
+        provider == .codex && codexThreadSource == "subagent"
+    }
     // Tokens broken out by what they bill as. cacheCreation costs
     // 1.25× input price; cacheRead costs 0.1× input price; the
     // others are 1× input / 5× input (output) respectively. Summing
@@ -297,12 +323,20 @@ nonisolated struct SessionIndexEntry: Codable, Equatable, Sendable {
     // already paid for by the session it was forked off.
     var isSuperseded: Bool { turns == 0 && (inherited?.turns ?? 0) > 0 }
 
-    var folderName: String { URL(fileURLWithPath: cwd).lastPathComponent }
-    var displayTitle: String {
+    var folderName: String {
+        isProjectlessCodexDesktop ? "Projectless" : URL(fileURLWithPath: cwd).lastPathComponent
+    }
+    var originalDisplayTitle: String {
+        let n = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !n.isEmpty { return n }
         let t = title?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines) ?? ""
         if !t.isEmpty { return t }
         let p = promptPreview?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return p.isEmpty ? folderName : p
+    }
+    var displayTitle: String {
+        let local = localName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return local.isEmpty ? originalDisplayTitle : local
     }
     var relativePath: String {
         let home = NSHomeDirectory()
@@ -347,10 +381,46 @@ nonisolated struct SessionIndex: Codable, Sendable {
     // first real user prompt is retained as a display fallback.
     // 23: Codex content state is the result of a deep scan; fork inheritance
     // also owns copied user messages and line changes.
-    static let currentVersion = 23
+    // 24: Codex Desktop provenance separates user tasks from internal
+    // subagents and identifies projectless scratch directories.
+    static let currentVersion = 24
 
     var version: Int = SessionIndex.currentVersion
     var entries: [SessionIndexEntry] = []
+
+    // `/clear` is a handoff, not an immutable terminal property of the old
+    // session. Claude lets that old id be resumed later; once its transcript
+    // contains activity newer than the handoff, presenting it as Cleared would
+    // hide a real live/finished run. A small tolerance covers final hook lines
+    // written on either side of the new transcript's creation.
+    nonisolated static func effectiveClearedSessionIds(
+        in entries: [SessionIndexEntry]
+    ) -> Set<String> {
+        var latestHandoff: [String: Date] = [:]
+        var missingHandoff = Set<String>()
+        for continuation in entries {
+            guard let previous = continuation.clearedFromSessionId else { continue }
+            if let startedAt = continuation.startedAt {
+                if let existing = latestHandoff[previous] {
+                    latestHandoff[previous] = max(existing, startedAt)
+                } else {
+                    latestHandoff[previous] = startedAt
+                }
+            } else {
+                // Preserve the historical behaviour when an incomplete cache
+                // has the relation but not the handoff timestamp.
+                missingHandoff.insert(previous)
+            }
+        }
+
+        let byId = Dictionary(uniqueKeysWithValues: entries.map { ($0.sessionId, $0) })
+        var result = missingHandoff.subtracting(latestHandoff.keys)
+        result.formUnion(latestHandoff.compactMap { previous, handoff in
+            guard let old = byId[previous] else { return previous }
+            return old.lastActivity > handoff.addingTimeInterval(2) ? nil : previous
+        })
+        return result
+    }
 
     // Hardcoded prices — refresh when Anthropic moves their pricing
     // page. Unknown models fall back to Sonnet (the middle tier).
@@ -395,12 +465,23 @@ nonisolated struct SessionIndex: Codable, Sendable {
 
 @MainActor
 final class SessionIndexer {
+    nonisolated enum CacheMigration: Equatable {
+        case none
+        // v23 already contains every aggregate used by v24. Only the first
+        // Codex session_meta record is needed for Desktop/subagent provenance.
+        case codexMetadata
+        case rebuildAll
+    }
+
     private(set) var entries: [SessionIndexEntry] = []
     // The raw array also contains metadata-only Codex placeholders so their
     // files can become real sessions incrementally. Every UI/search/report
     // consumer uses this filtered surface instead.
     var userFacingEntries: [SessionIndexEntry] {
-        entries.filter { !$0.isMetadataOnlyCodex }
+        entries.filter(Self.isUserFacing)
+    }
+    nonisolated static func isUserFacing(_ entry: SessionIndexEntry) -> Bool {
+        !entry.isMetadataOnlyCodex && !entry.isInternalCodexSubagent
     }
     var onUpdate: (() -> Void)?
     // Fired alongside onUpdate with the current entries — the search index
@@ -453,6 +534,7 @@ final class SessionIndexer {
     // A decodable older index is safe to display while its semantics are
     // rebuilt, but not safe to use as the next scan's cache.
     private var rebuildFromProvisionalCache = false
+    private var pendingCacheMigration: CacheMigration = .none
     // True while the main window is closed / miniaturized — nobody is
     // looking at the table, so the 2-second sweep is pure waste. The
     // menu bar runs off SessionMonitor and doesn't need the index.
@@ -555,6 +637,31 @@ final class SessionIndexer {
         onEntriesUpdated?(userFacingEntries)
     }
 
+    private func applyingCurrentLocalNames(to incoming: [SessionIndexEntry])
+        -> [SessionIndexEntry] {
+        let names = SessionNameStore.shared.names
+        return incoming.map { entry in
+            var entry = entry
+            entry.localName = names[entry.sessionId]
+            return entry
+        }
+    }
+
+    func setLocalName(_ raw: String?, for sessionId: String) {
+        guard entries.contains(where: { $0.sessionId == sessionId }) else { return }
+        let value = SessionNameStore.shared.setName(raw, for: sessionId)
+        var changed = false
+        for index in entries.indices where entries[index].sessionId == sessionId {
+            guard entries[index].localName != value else { continue }
+            entries[index].localName = value
+            changed = true
+        }
+        guard changed else { return }
+        indexDirty = true
+        maybeSaveIndex()
+        publish()
+    }
+
     // A pass over the transcripts is done. That also releases the background
     // scans held while it ran (the full-text backfill, the limit estimate) —
     // they were what turned launch into a four-way race for the same files.
@@ -573,14 +680,21 @@ final class SessionIndexer {
         reindexing = true
         let provisional = rebuildFromProvisionalCache
         rebuildFromProvisionalCache = false
+        let migration = pendingCacheMigration
+        pendingCacheMigration = .none
         let cached = provisional ? [] : entries
         let roots = SessionSourceStore.shared.indexRoots()
         let parked = ParkedSessions.shared.continuations
+        let localNames = SessionNameStore.shared.names
         WorkScheduler.shared.run(.init(id: "index-pass", group: WorkScheduler.Group.index, deferrable: false)) {
+            let passStarted = Date()
             // Phase 1 — cheap shallow pass. Returns one entry per
             // jsonl on disk: cache hits are full entries, misses are
             // stubs with only filesystem metadata populated.
-            let (allEntries, stubIds, codexPaths) = Self.rebuildShallow(cache: cached, roots: roots)
+            let (allEntries, stubIds, codexPaths) = Self.rebuildShallow(
+                cache: cached, roots: roots, localNames: localNames,
+                refreshCodexMetadata: migration == .codexMetadata)
+            let shallowSeconds = Date().timeIntervalSince(passStarted)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 // On an upgrade the decoded old index remains the coherent
@@ -588,7 +702,7 @@ final class SessionIndexer {
                 // has been rebuilt. Publishing shallow stubs (and later mixed
                 // chunks) is what made all Codex rows disappear on v21→v22.
                 if !provisional, allEntries != self.entries {
-                    self.entries = allEntries
+                    self.entries = self.applyingCurrentLocalNames(to: allEntries)
                     self.publish()
                 }
                 self.totalDeepScan = stubIds.count
@@ -596,8 +710,20 @@ final class SessionIndexer {
                 self.onProgress?()
             }
             guard !stubIds.isEmpty else {
+                Self.logIndexPass(
+                    mode: migration == .codexMetadata ? "migration" : "warm",
+                    entries: allEntries.count, scanned: 0,
+                    shallow: shallowSeconds, heads: 0, deep: 0, forks: 0,
+                    total: Date().timeIntervalSince(passStarted))
                 DispatchQueue.main.async { [weak self] in
-                    self?.passFinished()
+                    guard let self else { return }
+                    if migration != .none {
+                        self.entries = self.applyingCurrentLocalNames(to: allEntries)
+                        self.indexDirty = true
+                        self.maybeSaveIndex(force: true)
+                        self.publish()
+                    }
+                    self.passFinished()
                 }
                 return
             }
@@ -605,25 +731,38 @@ final class SessionIndexer {
             // the main thread every CHUNK files so the UI ticks.
             let chunk = 12
             var current = allEntries
+            let headsStarted = Date()
+            let forkFamilyIds = Self.prepareForkHeads(in: &current)
+            let headsSeconds = Date().timeIntervalSince(headsStarted)
+            let deepStarted = Date()
+            var forkRecords: [String: [String: ForkUsage]] = [:]
             var since = 0
+            var completed = 0
             for (idx, entry) in current.enumerated() where stubIds.contains(entry.sessionId) {
                 // Per-file pool: deepScan reads + JSON-decodes a whole
                 // transcript; without draining here, the autoreleased Foundation
                 // temporaries from every file pile up until the batch ends and
                 // balloon memory on a cold (re)index.
                 autoreleasepool {
-                    if let detailed = Self.deepScan(entry: entry, fileURL: codexPaths[entry.sessionId]) {
-                        current[idx] = detailed
+                    if let result = Self.deepScanResult(
+                        entry: entry, fileURL: codexPaths[entry.sessionId],
+                        collectForkUsage: forkFamilyIds.contains(entry.sessionId)
+                    ) {
+                        current[idx] = result.entry
+                        if let usage = result.forkUsage {
+                            forkRecords[entry.sessionId] = usage
+                        }
                     }
                 }
                 since += 1
+                completed += 1
                 if since >= chunk {
                     let snapshot = current
-                    let remaining = stubIds.count - (idx + 1)
+                    let remaining = stubIds.count - completed
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
                         if !provisional {
-                            self.entries = snapshot
+                            self.entries = self.applyingCurrentLocalNames(to: snapshot)
                             self.publish()
                         }
                         self.pendingDeepScan = max(0, remaining)
@@ -632,13 +771,23 @@ final class SessionIndexer {
                     since = 0
                 }
             }
+            let deepSeconds = Date().timeIntervalSince(deepStarted)
             // Counters are final — charge each API call to one session before
             // anything adds them up.
-            Self.resolveForks(&current, parkedInto: parked)
+            let forksStarted = Date()
+            Self.resolveForks(
+                &current, parkedInto: parked, forkRecords: forkRecords)
+            let forksSeconds = Date().timeIntervalSince(forksStarted)
+            Self.logIndexPass(
+                mode: provisional ? "rebuild" : "incremental",
+                entries: current.count, scanned: stubIds.count,
+                shallow: shallowSeconds, heads: headsSeconds,
+                deep: deepSeconds, forks: forksSeconds,
+                total: Date().timeIntervalSince(passStarted))
             let final = current
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.entries = final
+                self.entries = self.applyingCurrentLocalNames(to: final)
                 self.pendingDeepScan = 0
                 self.totalDeepScan = 0
                 self.passFinished()
@@ -663,27 +812,51 @@ final class SessionIndexer {
         reindexing = true
         let roots = SessionSourceStore.shared.indexRoots()
         let parked = ParkedSessions.shared.continuations
+        let localNames = SessionNameStore.shared.names
         WorkScheduler.shared.run(.init(id: "index-full", group: WorkScheduler.Group.index, priority: .interactive, deferrable: false)) {
+            let passStarted = Date()
             // Empty cache → every file is a fresh stub → deep-scanned in full.
-            let (stubs, stubIds, codexPaths) = Self.rebuildShallow(cache: [], roots: roots)
+            let (stubs, stubIds, codexPaths) = Self.rebuildShallow(
+                cache: [], roots: roots, localNames: localNames)
+            let shallowSeconds = Date().timeIntervalSince(passStarted)
             DispatchQueue.main.async { [weak self] in
                 self?.totalDeepScan = stubIds.count
                 self?.pendingDeepScan = stubIds.count
                 self?.onProgress?()
             }
             var current = stubs
+            let headsStarted = Date()
+            let forkFamilyIds = Self.prepareForkHeads(in: &current)
+            let headsSeconds = Date().timeIntervalSince(headsStarted)
+            let deepStarted = Date()
+            var forkRecords: [String: [String: ForkUsage]] = [:]
             for (idx, entry) in current.enumerated() where stubIds.contains(entry.sessionId) {
                 autoreleasepool {
-                    if let detailed = Self.deepScan(entry: entry, fileURL: codexPaths[entry.sessionId]) {
-                        current[idx] = detailed
+                    if let result = Self.deepScanResult(
+                        entry: entry, fileURL: codexPaths[entry.sessionId],
+                        collectForkUsage: forkFamilyIds.contains(entry.sessionId)
+                    ) {
+                        current[idx] = result.entry
+                        if let usage = result.forkUsage {
+                            forkRecords[entry.sessionId] = usage
+                        }
                     }
                 }
             }
-            Self.resolveForks(&current, parkedInto: parked)
+            let deepSeconds = Date().timeIntervalSince(deepStarted)
+            let forksStarted = Date()
+            Self.resolveForks(
+                &current, parkedInto: parked, forkRecords: forkRecords)
+            let forksSeconds = Date().timeIntervalSince(forksStarted)
+            Self.logIndexPass(
+                mode: "full", entries: current.count, scanned: stubIds.count,
+                shallow: shallowSeconds, heads: headsSeconds,
+                deep: deepSeconds, forks: forksSeconds,
+                total: Date().timeIntervalSince(passStarted))
             let final = current
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.entries = final
+                self.entries = self.applyingCurrentLocalNames(to: final)
                 self.pendingDeepScan = 0
                 self.totalDeepScan = 0
                 self.passFinished()
@@ -707,9 +880,14 @@ final class SessionIndexer {
         guard let data = try? Data(contentsOf: Self.indexURL),
               let idx = try? dec.decode(SessionIndex.self, from: data) else { return }
         let loaded = Self.prepareLoadedIndex(idx)
-        entries = loaded.entries
-        guard loaded.requiresRebuild else { return }
-        rebuildFromProvisionalCache = true
+        let localNames = SessionNameStore.shared.names
+        entries = loaded.entries.map { entry in
+            var entry = entry
+            entry.localName = localNames[entry.sessionId]
+            return entry
+        }
+        pendingCacheMigration = loaded.migration
+        rebuildFromProvisionalCache = loaded.migration == .rebuildAll
     }
 
     // Older decodable caches remain a coherent provisional screen while every
@@ -717,9 +895,16 @@ final class SessionIndexer {
     // inferred only for that presentation: unknown must not make real rows
     // disappear during the upgrade.
     nonisolated static func prepareLoadedIndex(_ idx: SessionIndex)
-        -> (entries: [SessionIndexEntry], requiresRebuild: Bool) {
+        -> (entries: [SessionIndexEntry], migration: CacheMigration) {
         guard idx.version != SessionIndex.currentVersion else {
-            return (idx.entries, false)
+            return (idx.entries, .none)
+        }
+        // v24 added only Codex Desktop/subagent provenance. Those values all
+        // live in the first session_meta record, so retaining v23's aggregate
+        // counters and byte cursors is exact. Re-reading ~one line per Codex
+        // rollout replaces a multi-gigabyte all-provider rebuild.
+        if idx.version == 23 {
+            return (idx.entries, .codexMetadata)
         }
         var entries = idx.entries
         // Optional fields let the immediately previous cache decode. Infer only
@@ -733,7 +918,7 @@ final class SessionIndexer {
                 || !(e.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             entries[i].codexContentState = hasConversation ? .conversation : .metadataOnly
         }
-        return (entries, true)
+        return (entries, .rebuildAll)
     }
 
     nonisolated private static func saveToDisk(_ idx: SessionIndex) {
@@ -757,8 +942,20 @@ final class SessionIndexer {
         abs(a.timeIntervalSince(b)) < 0.002
     }
 
+    // A failed deep scan can leave a zero-cursor stub with current filesystem
+    // metadata. Size + mtime alone must not turn that stub into a permanent
+    // cache hit; only a cursor at the previous EOF proves content was parsed.
+    nonisolated static func isFullyCached(
+        _ entry: SessionIndexEntry, mtime: Date, size: Int64
+    ) -> Bool {
+        sameTimestamp(entry.fileModified, mtime)
+            && entry.fileSize == size
+            && entry.lastParsedSize == entry.fileSize
+    }
+
     nonisolated private static func rebuildShallow(
-        cache: [SessionIndexEntry], roots: [SessionIndexRoot]
+        cache: [SessionIndexEntry], roots: [SessionIndexRoot], localNames: [String: String],
+        refreshCodexMetadata: Bool = false
     ) -> (entries: [SessionIndexEntry], stubIds: Set<String>, codexPaths: [String: URL]) {
         let cacheBySessionId: [String: SessionIndexEntry] = Dictionary(
             uniqueKeysWithValues: cache.map { ($0.sessionId, $0) }
@@ -771,6 +968,7 @@ final class SessionIndexer {
         // tree once per stub.
         var codexPaths: [String: URL] = [:]
         let includeTemporary = UserDefaults.standard.bool(forKey: "showTemporarySessions")
+        let codexDesktop = codexDesktopCatalog()
 
         // Claude — ~/.claude/projects/<encoded-cwd>/<sessionId>.jsonl.
         if let projectDirs = try? fm.contentsOfDirectory(at: projectsDir, includingPropertiesForKeys: nil) {
@@ -818,9 +1016,7 @@ final class SessionIndexer {
                     let createdAt = attrs[.creationDate] as? Date
                     let cached = cacheBySessionId[sessionId]
 
-                    if let c = cached,
-                       sameTimestamp(c.fileModified, mtime),
-                       c.fileSize == size {
+                    if let c = cached, isFullyCached(c, mtime: mtime, size: size) {
                         // Fully cached — no parse needed at all.
                         found.append(c)
                         continue
@@ -872,9 +1068,11 @@ final class SessionIndexer {
                 let sessionId = String(basename.suffix(36))
                 guard sessionId.count == 36 else { continue }
 
-                if let cached = cacheBySessionId[sessionId],
-                   sameTimestamp(cached.fileModified, mtime),
-                   cached.fileSize == size {
+                if var cached = cacheBySessionId[sessionId],
+                   isFullyCached(cached, mtime: mtime, size: size) {
+                    if refreshCodexMetadata {
+                        cached = refreshingCodexMetadata(in: cached, at: jsonl)
+                    }
                     found.append(cached)
                     continue
                 }
@@ -886,6 +1084,9 @@ final class SessionIndexer {
                     // steady — a live session used to fall through to a zeroed
                     // stub every pass, and since the table sorts by activity it
                     // was always the top row blanking once a second.
+                    if refreshCodexMetadata {
+                        c = refreshingCodexMetadata(in: c, at: jsonl)
+                    }
                     c.fileSize = size
                     c.fileModified = mtime
                     found.append(c)
@@ -933,8 +1134,7 @@ final class SessionIndexer {
                               let size = (attrs[.size] as? NSNumber)?.int64Value
                         else { continue }
                         if let cached = cacheBySessionId[sessionId],
-                           sameTimestamp(cached.fileModified, mtime),
-                           cached.fileSize == size {
+                           isFullyCached(cached, mtime: mtime, size: size) {
                             found.append(cached)
                             continue
                         }
@@ -976,8 +1176,58 @@ final class SessionIndexer {
         found.append(contentsOf: external.entries)
         stubIds.formUnion(external.stubIds)
         codexPaths.merge(external.filePaths) { current, _ in current }
+        // Desktop-owned labels and project assignment live outside rollout
+        // files and can change without touching them. Overlay this cheap
+        // catalog on every shallow pass, including full cache hits.
+        for index in found.indices where found[index].provider == .codex
+            && !found[index].isExternalSource {
+            let sessionId = found[index].sessionId
+            found[index].name = codexDesktop.names[sessionId]
+            found[index].isProjectlessCodexDesktop = codexDesktop.projectless.contains(sessionId)
+        }
+        for index in found.indices {
+            found[index].localName = localNames[found[index].sessionId]
+        }
         found.sort { $0.lastActivity > $1.lastActivity }
         return (found, stubIds, codexPaths)
+    }
+
+    nonisolated struct CodexDesktopCatalog {
+        var names: [String: String] = [:]
+        var projectless: Set<String> = []
+    }
+
+    // Codex Desktop keeps mutable task presentation outside the append-only
+    // rollouts: session_index.jsonl owns the sidebar label, and global state
+    // owns the explicit projectless set. Both files are small and read once per
+    // index pass rather than once per session.
+    nonisolated static func codexDesktopCatalog(at suppliedRoot: URL? = nil)
+        -> CodexDesktopCatalog {
+        let root = suppliedRoot ?? codexSessionsDir.deletingLastPathComponent()
+        var result = CodexDesktopCatalog()
+
+        struct NameRecord: Decodable {
+            let id: String
+            let threadName: String
+        }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let namesURL = root.appendingPathComponent("session_index.jsonl")
+        if FileManager.default.fileExists(atPath: namesURL.path) {
+            _ = JSONLReader.stream(at: namesURL, from: 0) { data in
+                guard let record = try? decoder.decode(NameRecord.self, from: data) else { return }
+                let name = record.threadName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { result.names[record.id] = name }
+            }
+        }
+
+        let stateURL = root.appendingPathComponent(".codex-global-state.json")
+        if let data = try? Data(contentsOf: stateURL),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let ids = object["projectless-thread-ids"] as? [String] {
+            result.projectless = Set(ids)
+        }
+        return result
     }
 
     nonisolated private struct ExternalScanResult {
@@ -1003,7 +1253,7 @@ final class SessionIndexer {
         func cachedEntry(_ id: String, root: SessionIndexRoot, path: URL,
                          mtime: Date, size: Int64) -> SessionIndexEntry? {
             guard var cached = cacheBySessionId[id], cached.sourceID == root.sourceID,
-                  sameTimestamp(cached.fileModified, mtime), cached.fileSize == size
+                  isFullyCached(cached, mtime: mtime, size: size)
             else { return nil }
             cached.sourceName = root.sourceName
             cached.transcriptPath = path.path
@@ -1159,6 +1409,39 @@ final class SessionIndexer {
 
     // MARK: - Fork families
 
+    // Discover family membership before the deep pass. A short first-record
+    // probe lets the main fold collect per-record fork accounting only for the
+    // handful of duplicated families, avoiding a second full read afterwards.
+    nonisolated private static func prepareForkHeads(
+        in entries: inout [SessionIndexEntry]
+    ) -> Set<String> {
+        var byHead: [String: [String]] = [:]
+        for index in entries.indices where entries[index].provider == .claude {
+            if entries[index].headUuid == nil {
+                let path = transcriptFile(entries[index])
+                if let head = readHeadUuid(at: path) {
+                    entries[index].headUuid = head
+                } else if FileManager.default.fileExists(atPath: path) {
+                    entries[index].headUuid = ""
+                }
+            }
+            guard let head = entries[index].headUuid, !head.isEmpty else { continue }
+            byHead[head, default: []].append(entries[index].sessionId)
+        }
+        return Set(byHead.values.filter { $0.count > 1 }.flatMap { $0 })
+    }
+
+    nonisolated private static func logIndexPass(
+        mode: String, entries: Int, scanned: Int,
+        shallow: TimeInterval, heads: TimeInterval, deep: TimeInterval,
+        forks: TimeInterval, total: TimeInterval
+    ) {
+        NSLog(
+            "EpiScope index [%@]: %d entries, %d parsed; shallow %.3fs, "
+                + "heads %.3fs, deep %.3fs, forks %.3fs, total %.3fs",
+            mode, entries, scanned, shallow, heads, deep, forks, total)
+    }
+
     // Claude Code forks a conversation into a second transcript on ⌃B, on a
     // rewind and on a resume from an earlier point: the records so far are
     // copied verbatim into a new session id and both files stay on disk. The
@@ -1175,8 +1458,10 @@ final class SessionIndexer {
     // The overlap cannot grow: after the fork the two processes never write the
     // same record again. So this runs once per family and again only when the
     // family gains or loses a member — a growing member is left alone.
-    nonisolated private static func resolveForks(_ entries: inout [SessionIndexEntry],
-                                                 parkedInto: [String: String]) {
+    nonisolated private static func resolveForks(
+        _ entries: inout [SessionIndexEntry], parkedInto: [String: String],
+        forkRecords: [String: [String: ForkUsage]] = [:]
+    ) {
         // Only Claude transcripts carry record uuids; Codex rollouts and the
         // desktop audit log cannot fork this way and never form a family.
         var byHead: [String: [Int]] = [:]
@@ -1230,7 +1515,9 @@ final class SessionIndexer {
             for idx in ordered {
                 restoreInherited(&entries[idx])
                 var mine = InheritedUsage(familyKey: key, from: "")
-                for (recordKey, usage) in forkUsage(at: transcriptFile(entries[idx])) {
+                let records = forkRecords[entries[idx].sessionId]
+                    ?? forkUsage(at: transcriptFile(entries[idx]))
+                for (recordKey, usage) in records {
                     guard let owner = seen[recordKey] else {
                         seen[recordKey] = entries[idx].sessionId
                         continue
@@ -1390,10 +1677,33 @@ final class SessionIndexer {
     // Phase-2 deep scan: locates the jsonl for a stub entry and parses
     // the heavy fields (tokens, title, model, branch, ...). Returns nil
     // if the file disappeared between shallow and deep pass.
-    nonisolated private static func deepScan(entry: SessionIndexEntry, fileURL: URL?) -> SessionIndexEntry? {
+    // Internal so parser-level regressions can exercise the same complete fold
+    // as production through @testable import.
+    nonisolated static func deepScan(entry: SessionIndexEntry, fileURL: URL?) -> SessionIndexEntry? {
+        deepScanResult(
+            entry: entry, fileURL: fileURL, collectForkUsage: false)?.entry
+    }
+
+    nonisolated static func deepScanWithForkUsage(
+        entry: SessionIndexEntry, fileURL: URL?
+    ) -> (entry: SessionIndexEntry, forkUsage: [String: ForkUsage])? {
+        guard let result = deepScanResult(
+            entry: entry, fileURL: fileURL, collectForkUsage: true
+        ) else { return nil }
+        return (result.entry, result.forkUsage ?? [:])
+    }
+
+    nonisolated private struct DeepScanResult {
+        let entry: SessionIndexEntry
+        let forkUsage: [String: ForkUsage]?
+    }
+
+    nonisolated private static func deepScanResult(
+        entry: SessionIndexEntry, fileURL: URL?, collectForkUsage: Bool
+    ) -> DeepScanResult? {
         switch entry.provider {
         case .claude:
-            let jsonl = fileURL ?? URL(fileURLWithPath: jsonlPath(for: entry))
+            guard let jsonl = fileURL ?? transcriptURL(for: entry) else { return nil }
             // Seed accumulators with what we already had from cache
             // (zeros if this is a fresh entry).
             // Seed with the previously known cwd / titles so an
@@ -1424,7 +1734,14 @@ final class SessionIndexer {
                 linesRemoved: entry.linesRemoved
             )
             guard FileManager.default.fileExists(atPath: jsonl.path) else { return nil }
-            let stats = foldUsage(seed: seed, at: jsonl, fromOffset: entry.lastParsedSize)
+            // A fork map must describe the complete transcript. On an
+            // incremental scan foldUsage sees only the appended tail, so keep
+            // the established full-file fallback in resolveForks for that
+            // case. Cold scans still avoid the duplicate second read.
+            let folded = foldUsage(
+                seed: seed, at: jsonl, fromOffset: entry.lastParsedSize,
+                collectForkUsage: collectForkUsage && entry.lastParsedSize == 0)
+            let stats = folded.stats
             var out = entry
             out.title = stats.aiTitle
             out.name = stats.customTitle
@@ -1453,7 +1770,7 @@ final class SessionIndexer {
             out.lastRecordAt = Self.later(entry.lastRecordAt,
                                           Self.parseTimestamp(stats.lastRecordAt))
             out.lastParsedSize = entry.fileSize
-            return out
+            return DeepScanResult(entry: out, forkUsage: folded.forkUsage)
         case .codex:
             guard let jsonl = fileURL ?? locateCodexJsonl(sessionId: entry.sessionId)
             else { return nil }
@@ -1469,6 +1786,9 @@ final class SessionIndexer {
             out.title = codex.title
             out.model = codex.model
             out.effort = codex.effort
+            out.entrypoint = codex.entrypoint
+            out.codexThreadSource = codex.threadSource
+            out.codexParentSessionId = codex.parentSessionId
             out.inputTokens = codex.inputTokens
             out.cacheCreationTokens = codex.cacheCreationTokens
             out.cacheReadTokens = codex.cacheReadTokens
@@ -1487,7 +1807,7 @@ final class SessionIndexer {
             // pass saw: a file that grew mid-scan would otherwise have its
             // overlap re-counted on the next pass.
             out.lastParsedSize = consumed
-            return out
+            return DeepScanResult(entry: out, forkUsage: nil)
         case .claudeDesktop:
             guard let meta = fileURL ?? locateClaudeDesktopMeta(sessionId: entry.sessionId)
             else { return nil }
@@ -1517,7 +1837,7 @@ final class SessionIndexer {
             // fileModified stays the transcript mtime set in the shallow pass,
             // so the next shallow comparison still hits the cache.
             out.lastParsedSize = consumed
-            return out
+            return DeepScanResult(entry: out, forkUsage: nil)
         }
     }
 
@@ -1529,6 +1849,9 @@ final class SessionIndexer {
         var title: String?
         var model: String?
         var effort: String?
+        var entrypoint: String?
+        var threadSource: String?
+        var parentSessionId: String?
         var startedAt: Date?
         var inputTokens: Int64 = 0
         var cacheCreationTokens: Int64 = 0
@@ -1541,6 +1864,42 @@ final class SessionIndexer {
     nonisolated private struct CodexSessionMeta: Decodable {
         let cwd: String?
         let timestamp: String?
+        let originator: String?
+        let threadSource: String?
+        let parentThreadId: String?
+    }
+
+    // Targeted v23 -> v24 migration. Every new field lives in Codex's first
+    // session_meta record, so this deliberately never enters the transcript
+    // body and never touches the already-correct aggregate counters/cursor.
+    nonisolated static func refreshingCodexMetadata(
+        in entry: SessionIndexEntry, at url: URL
+    ) -> SessionIndexEntry {
+        guard let line = JSONLReader.firstLine(at: url) else { return entry }
+        struct MetaRecord: Decodable {
+            let type: String?
+            let payload: CodexSessionMeta?
+        }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let record = try? decoder.decode(MetaRecord.self, from: line),
+              record.type == "session_meta", let meta = record.payload else {
+            return entry
+        }
+
+        var out = entry
+        if let cwd = meta.cwd, !cwd.isEmpty { out.cwd = cwd }
+        out.entrypoint = meta.originator?
+            .caseInsensitiveCompare("Codex Desktop") == .orderedSame
+            ? "codex-desktop" : out.entrypoint
+        out.codexThreadSource = meta.threadSource
+        out.codexParentSessionId = meta.parentThreadId
+        if let timestamp = meta.timestamp {
+            let parser = ISO8601DateFormatter()
+            parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            out.startedAt = parser.date(from: timestamp) ?? out.startedAt
+        }
+        return out
     }
 
     nonisolated private struct CodexTurnContext: Decodable {
@@ -1599,6 +1958,11 @@ final class SessionIndexer {
                 struct MetaRecord: Decodable { let payload: CodexSessionMeta? }
                 if let rec = try? decoder.decode(MetaRecord.self, from: lineData) {
                     if let cwd = rec.payload?.cwd { stats.cwd = cwd }
+                    if rec.payload?.originator?.caseInsensitiveCompare("Codex Desktop") == .orderedSame {
+                        stats.entrypoint = "codex-desktop"
+                    }
+                    stats.threadSource = rec.payload?.threadSource
+                    stats.parentSessionId = rec.payload?.parentThreadId
                     if let ts = rec.payload?.timestamp,
                        let d = isoParser.date(from: ts) {
                         stats.startedAt = d
@@ -1669,6 +2033,9 @@ final class SessionIndexer {
             title: e.title,
             model: e.model,
             effort: e.effort,
+            entrypoint: e.entrypoint,
+            threadSource: e.codexThreadSource,
+            parentSessionId: e.codexParentSessionId,
             startedAt: e.startedAt,
             inputTokens: e.inputTokens,
             cacheCreationTokens: e.cacheCreationTokens,
@@ -1815,6 +2182,11 @@ final class SessionIndexer {
         var linesRemoved: Int64 = 0
     }
 
+    nonisolated private struct UsageFoldResult {
+        let stats: UsageStats
+        let forkUsage: [String: ForkUsage]?
+    }
+
     // Edit / Write tool results: the toolUseResult payload on a user
     // record. "update" carries structuredPatch hunks whose +/- lines
     // are the add/remove counts; "create" carries the new file's
@@ -1919,9 +2291,11 @@ final class SessionIndexer {
     nonisolated private static func foldUsage(
         seed: UsageStats,
         at url: URL,
-        fromOffset offset: Int64
-    ) -> UsageStats {
+        fromOffset offset: Int64,
+        collectForkUsage: Bool = false
+    ) -> UsageFoldResult {
         var stats = seed
+        var forkRecords: [String: ForkUsage]? = collectForkUsage ? [:] : nil
 
         let assistantSig = "\"type\":\"assistant\"".data(using: .utf8)!
         let userSig = "\"type\":\"user\"".data(using: .utf8)!
@@ -1976,6 +2350,9 @@ final class SessionIndexer {
                 stats.awaitingClearedFromSessionId = false
             }
             if lineData.range(of: userSig) != nil {
+                let forkRecord: ForkUserRecord? = collectForkUsage
+                    ? (try? decoder.decode(ForkUserRecord.self, from: lineData))
+                    : nil
                 if let rec = try? titleDecoder.decode(UserPromptLine.self, from: lineData) {
                     if stats.headUuid == nil, rec.type == "user",
                        let uuid = rec.uuid, !uuid.isEmpty { stats.headUuid = uuid }
@@ -1984,32 +2361,49 @@ final class SessionIndexer {
                         stats.promptPreview = preview
                     }
                 }
-                if lineData.range(of: toolUseIdSig) == nil {
-                    stats.userMessageCount += 1
-                } else if lineData.range(of: patchSig) != nil,
-                          let patch = try? decoder.decode(PatchLine.self, from: lineData),
-                          let result = patch.toolUseResult {
+                if lineData.range(of: patchSig) != nil,
+                   let patch = try? decoder.decode(PatchLine.self, from: lineData),
+                   let result = patch.toolUseResult {
                     // Claude Code 2.1 stopped labelling Edit results: an update
                     // now carries oldString / newString / structuredPatch and
                     // no `type` at all, which silently zeroed the line churn of
                     // every recent session. Older transcripts still say
                     // "update", so both shapes count.
+                    var forkUsage = ForkUsage()
+                    var recognizedPatch = false
                     switch result.type {
                     case "update", nil:
+                        recognizedPatch = true
                         for hunk in result.structuredPatch ?? [] {
                             for l in hunk.lines ?? [] {
-                                if l.hasPrefix("+") { stats.linesAdded += 1 }
-                                else if l.hasPrefix("-") { stats.linesRemoved += 1 }
+                                if l.hasPrefix("+") {
+                                    stats.linesAdded += 1
+                                    forkUsage.linesAdded += 1
+                                } else if l.hasPrefix("-") {
+                                    stats.linesRemoved += 1
+                                    forkUsage.linesRemoved += 1
+                                }
                             }
                         }
                     case "create":
+                        recognizedPatch = true
                         if let content = result.content, !content.isEmpty {
-                            stats.linesAdded += Int64(content.utf8.lazy.filter { $0 == 0x0a }.count) + 1
+                            let lines = Int64(content.utf8.lazy.filter { $0 == 0x0a }.count) + 1
+                            stats.linesAdded += lines
+                            forkUsage.linesAdded += lines
                         }
                     default:
                         // Read echoes / file_unchanged / bash output
                         // that merely mentions structuredPatch.
                         break
+                    }
+                    if recognizedPatch, let uuid = forkRecord?.uuid {
+                        forkRecords?["u:" + uuid] = forkUsage
+                    }
+                } else if lineData.range(of: toolUseIdSig) == nil {
+                    stats.userMessageCount += 1
+                    if let uuid = forkRecord?.uuid {
+                        forkRecords?["u:" + uuid] = ForkUsage(userMessages: 1)
                     }
                 }
                 return
@@ -2060,13 +2454,21 @@ final class SessionIndexer {
             }
             // Each distinct assistant response (requestId) is one model turn.
             if !alreadyCounted { stats.turns += 1 }
+            if collectForkUsage, !alreadyCounted, let rid = rec.requestId {
+                let usage = rec.message?.usage
+                forkRecords?["a:" + rid] = ForkUsage(
+                    input: usage?.inputTokens ?? 0,
+                    cacheCreation: usage?.cacheCreationInputTokens ?? 0,
+                    cacheRead: usage?.cacheReadInputTokens ?? 0,
+                    output: usage?.outputTokens ?? 0, turns: 1)
+            }
             guard !alreadyCounted, let usage = rec.message?.usage else { return }
             stats.inputTokens += usage.inputTokens ?? 0
             stats.cacheCreationTokens += usage.cacheCreationInputTokens ?? 0
             stats.cacheReadTokens += usage.cacheReadInputTokens ?? 0
             stats.outputTokens += usage.outputTokens ?? 0
         }
-        return stats
+        return UsageFoldResult(stats: stats, forkUsage: forkRecords)
     }
 
 
@@ -2358,7 +2760,9 @@ final class SessionIndexer {
         }
         switch entry.provider {
         case .claude:
-            return insideProjects(URL(fileURLWithPath: jsonlPath(for: entry)))
+            return builtInClaudeTranscriptURL(
+                sessionId: entry.sessionId, cwd: entry.cwd,
+                transcriptPath: entry.transcriptPath)
         case .codex:
             return locateCodexJsonl(sessionId: entry.sessionId)
         case .claudeDesktop:
@@ -2379,14 +2783,34 @@ final class SessionIndexer {
         }
         switch provider {
         case .claude:
-            return insideProjects(ClaudeProjectPath.transcript(
-                sessionId: sessionId, cwd: cwd, in: projectsDir))
+            return builtInClaudeTranscriptURL(
+                sessionId: sessionId, cwd: cwd, transcriptPath: transcriptPath)
         case .codex:
             return locateCodexJsonl(sessionId: sessionId)
         case .claudeDesktop:
             guard let meta = locateClaudeDesktopMeta(sessionId: sessionId) else { return nil }
             return meta.deletingPathExtension().appendingPathComponent("audit.jsonl")
         }
+    }
+
+    // Prefer the exact path the shallow walk observed. Reconstructing it from
+    // cwd is only a compatibility fallback: recent Claude Code versions also
+    // normalize dot-prefixed components, so encoding the authoritative cwd no
+    // longer necessarily reproduces the directory on disk. The observed path
+    // comes back from the persisted index, so validate both its boundary and
+    // filename before using it.
+    nonisolated private static func builtInClaudeTranscriptURL(
+        sessionId: String, cwd: String, transcriptPath: String?
+    ) -> URL? {
+        if let transcriptPath {
+            let observed = URL(fileURLWithPath: transcriptPath)
+            if observed.lastPathComponent == "\(sessionId).jsonl",
+               let safe = insideProjects(observed) {
+                return safe
+            }
+        }
+        return insideProjects(ClaudeProjectPath.transcript(
+            sessionId: sessionId, cwd: cwd, in: projectsDir))
     }
 
     // Sessions can run to tens of MB; rendering the whole thing into one

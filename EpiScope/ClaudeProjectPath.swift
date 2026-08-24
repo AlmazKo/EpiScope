@@ -9,13 +9,11 @@ import Foundation
 // reads back as /Users/me/orders/service. Half of this machine's project dirs
 // have a hyphen in the last component, so this is the common case, not an edge.
 //
-// What saves the lookup path is that `encode(decode(x)) == x`: a mis-decoded cwd
-// still re-encodes to the directory it came from, so opening a transcript works
-// even when the cwd we display is wrong. That is why the flaw stayed invisible.
-// It follows that a decoded cwd is safe as a lookup key and unsafe as an
-// identity: never compare it against an authoritative cwd (deepScan overwrites
-// SessionIndexEntry.cwd with the one recorded inside the transcript), or the
-// same project ends up as two different groups.
+// Newer Claude Code builds also normalize dot-prefixed components in worktree
+// paths (`/.claude/` becomes `--claude-`), so even re-encoding a decoded cwd is
+// no longer guaranteed to recover the directory name. Session discovery must
+// retain the exact transcript path it observed; this decoder is only a display
+// placeholder until deepScan reads the authoritative cwd from the transcript.
 //
 // This lived hand-written in six places, four encoding and two decoding. One
 // home makes the asymmetry above statable in exactly one comment instead of

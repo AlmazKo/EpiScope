@@ -1,7 +1,7 @@
 import AppKit
 import UserNotifications
 
-// Terminal-agnostic Claude Code session tracker. EpiScope is the single
+// Terminal-agnostic Claude Code and Codex session tracker. EpiScope is the single
 // publisher of ~/.claude/state/cc-states.json; the kitty painter,
 // cc-open and SessionMonitor are consumers of that contract and don't
 // care who writes it. (A reference Python implementation, state-core.py,
@@ -18,14 +18,15 @@ import UserNotifications
 //   3. State per session: hook signal (~/.claude/state/sig-<session_id>)
 //      complements CC status (busy → thinking, idle → done); transcript
 //      terminal events add `error` / `error_attended` states. Opening a done or
-//      failed turn through EpiScope acknowledges it, while permission requests
-//      stay active until CC leaves `waiting`.
+//      failed turn records attendance for notification deduplication, while
+//      permission requests stay active until CC leaves `waiting`.
 //   4. Snapshot goes to cc-states.json (v1 envelope, atomic rename,
 //      mtime is the heartbeat).
 //
 // It also owns user notifications: a banner on the done / error /
-// needs_permission transitions. Finished and Error are removed once attended;
-// a permission banner remains until Claude or Codex leaves `waiting`.
+// needs_permission transitions. Attendance suppresses repeated banners; Error
+// remains visible to the menu bar until the session publishes another state,
+// and a permission request remains until Claude or Codex leaves `waiting`.
 // Clicking a banner focuses the hosting terminal/app via cc-open — the
 // exact same path as a double-click in the sessions table.
 final class TerminalTracker: NSObject {
@@ -38,9 +39,9 @@ final class TerminalTracker: NSObject {
     // window) — routed here because this class is the UNUserNotification
     // delegate for the whole app.
     var onReportNotificationClick: (() -> Void)?
-    // The monitor owns UI status, but Codex publishes no session-state file.
-    // Hand it the pid → rollout join this tracker already paid to discover so
-    // Stop/Delete do not invent a second lsof/process scanner.
+    // Codex has no standalone live-session file. Hand the monitor the pid →
+    // rollout join this tracker already paid to discover so Stop/Delete and
+    // hook fallbacks do not invent a second lsof/process scanner.
     var onLiveProcessesChange: (([String: TrackedLiveProcess]) -> Void)?
 
     static let interval: TimeInterval = 1.0
@@ -101,9 +102,17 @@ final class TerminalTracker: NSObject {
     // not); ccTty maps confirmed-claude pids to their tty ("" = no tty).
     private var ccTty: [Int: String] = [:]
     private var ccChecked: Set<Int> = []
-    // Codex pid → (rollout sessionId, cwd, rollout path). A process holds these for
-    // its lifetime, so lsof runs once per pid, not every tick.
-    private var codexInfoCache: [Int: (sessionId: String, cwd: String, rolloutPath: String)] = [:]
+    private struct CodexOpenRollout {
+        let sessionId: String
+        let cwd: String
+        let rolloutPath: String
+        let isDesktop: Bool
+        let isInternalSubagent: Bool
+    }
+    // CLI Codex owns one rollout for its lifetime. Codex Desktop instead runs
+    // one shared app-server process that can keep several task rollouts open;
+    // retain every join rather than letting the last lsof line win.
+    private var codexInfoCache: [Int: [CodexOpenRollout]] = [:]
     private var lastPublishedLiveProcesses: [String: TrackedLiveProcess] = [:]
 
     // Transcript tails are only decoded after the file changes. The state
@@ -115,6 +124,12 @@ final class TerminalTracker: NSObject {
         let errored: Bool
     }
     private var turnOutcomeCache: [String: TurnOutcomeCacheEntry] = [:]
+    private struct CodexLifecycleCacheEntry {
+        let mtime: Date
+        let size: UInt64
+        let busyStart: Int64?
+    }
+    private var codexLifecycleCache: [String: CodexLifecycleCacheEntry] = [:]
 
     private let home = FileManager.default.homeDirectoryForCurrentUser.path
     private var stateDir: String { home + "/.claude/state" }
@@ -205,9 +220,17 @@ final class TerminalTracker: NSObject {
         var liveProcesses: [String: TrackedLiveProcess] = [:]
         for session in sessions {
             let provider: SessionProvider = session.entrypoint == "codex" ? .codex : .claude
+            let rolloutPath = provider == .codex
+                ? codexInfoCache[session.pid]?.first(where: {
+                    $0.sessionId == session.sessionId
+                })?.rolloutPath
+                : nil
             liveProcesses[session.sessionId] = TrackedLiveProcess(
                 pid: session.pid, sessionId: session.sessionId,
-                cwd: session.cwd, provider: provider)
+                cwd: session.cwd, provider: provider,
+                status: session.status,
+                statusUpdatedAt: session.statusUpdatedAt,
+                rolloutPath: rolloutPath)
         }
         if liveProcesses != lastPublishedLiveProcesses {
             lastPublishedLiveProcesses = liveProcesses
@@ -317,25 +340,26 @@ final class TerminalTracker: NSObject {
                 term = ancestry[s.pid]?.term
                 ancestryRef = ancestry[s.pid]?.ref
             }
-            // Codex has no hook signals / "done" semantics here. Its rollout
-            // tail exposes both unresolved approvals and terminal turn errors.
+            // Codex lifecycle hooks now feed the same signal directory as
+            // Claude. The rollout tail remains the fallback for unresolved
+            // approvals and terminal errors, including older Codex versions
+            // and hooks that have not yet passed the one-time trust review.
             let running = s.isSdkCli && !childAges.isEmpty
                 ? toolRunning(pid: s.pid, sid: s.sessionId, ages: childAges)
                 : false
             let state: String
             if s.entrypoint == "codex" {
-                if codexWaitingSessionIds.contains(s.sessionId) {
-                    state = "needs_permission"
-                } else if let info = codexInfoCache[s.pid], codexTurnErrored(at: info.rolloutPath) {
-                    state = errorState(sid: s.sessionId)
-                } else {
-                    // Codex has no busy status that would clear this marker for
-                    // us. A later non-error rollout outcome starts a fresh
-                    // acknowledgment cycle for the next failed turn.
-                    try? FileManager.default.removeItem(
-                        atPath: stateDir + "/attended-" + s.sessionId)
-                    state = "idle"
-                }
+                let info = codexInfoCache[s.pid]?.first(where: {
+                    $0.sessionId == s.sessionId
+                })
+                let status = codexWaitingSessionIds.contains(s.sessionId)
+                    ? "waiting"
+                    : (s.status ?? "")
+                state = computeCodexState(
+                    sid: s.sessionId,
+                    status: status,
+                    turnErrored: info.map { codexTurnErrored(at: $0.rolloutPath) } ?? false,
+                    focused: loc?.focused ?? false)
             } else {
                 state = computeState(
                     sid: s.sessionId,
@@ -418,9 +442,9 @@ final class TerminalTracker: NSObject {
         kill(pid_t(pid), 0) == 0 || errno == EPERM
     }
 
-    // Live Codex sessions as SessionInfo, for terminal location. The
-    // codex process holds its rollout jsonl open, so lsof yields both
-    // the session id (rollout uuid) and the cwd; tty comes from ps.
+    // Live Codex sessions as SessionInfo, for terminal location and status.
+    // CLI processes own one rollout. Codex Desktop's shared helper owns many,
+    // so one pid can deliberately produce several SessionInfo values here.
     private func codexSessions() -> ([SessionInfo], [Int: String]) {
         guard let out = runShell(["/bin/ps", "-axo", "pid=,tty=,comm="]) else { return ([], [:]) }
         var alive: [SessionInfo] = []
@@ -433,32 +457,51 @@ final class TerminalTracker: NSObject {
             guard (comm.components(separatedBy: "/").last ?? comm) == "codex" else { continue }
             seenPids.insert(pid)
 
-            let info: (sessionId: String, cwd: String, rolloutPath: String)
-            if let cached = codexInfoCache[pid] {
-                info = cached
-            } else if let resolved = codexLsof(pid: pid) {
-                info = resolved
-                codexInfoCache[pid] = resolved
+            let cached = codexInfoCache[pid]
+            // A Desktop app-server opens and closes task rollouts without
+            // changing pid. Refresh its join on every (already throttled)
+            // Codex discovery pass; regular one-rollout CLI processes stay on
+            // the cheap lifetime cache.
+            let shouldRefresh = cached == nil
+                || cached?.isEmpty == true
+                || cached?.contains(where: { $0.isDesktop }) == true
+            let infos: [CodexOpenRollout]
+            if shouldRefresh, let resolved = codexLsof(pid: pid), !resolved.isEmpty {
+                // Codex Desktop's shared app-server also keeps internal helper
+                // rollouts open (guardian and other subagents). They are not
+                // standalone user tasks and the main table already hides them;
+                // publishing them as live processes created a second menu row
+                // and chart slot beside their parent. Keep every ordinary
+                // rollout — multiple real tasks may share this same pid.
+                infos = resolved.filter { !$0.isInternalSubagent }
+                codexInfoCache[pid] = infos
+            } else if let cached {
+                infos = cached
             } else {
                 continue
             }
             let tty = String(parts[1])
             if tty != "??" && tty != "-" { ttys[pid] = "/dev/" + tty }
-            alive.append(SessionInfo(
-                pid: pid, sessionId: info.sessionId, cwd: info.cwd,
-                status: nil, waitingFor: nil, updatedAt: nil, entrypoint: "codex"))
+            for info in infos {
+                let busyStart = codexBusyStartCached(at: info.rolloutPath)
+                alive.append(SessionInfo(
+                    pid: pid, sessionId: info.sessionId, cwd: info.cwd,
+                    status: busyStart == nil ? nil : "busy",
+                    waitingFor: nil, updatedAt: busyStart,
+                    statusUpdatedAt: busyStart, entrypoint: "codex"))
+            }
         }
         codexInfoCache = codexInfoCache.filter { seenPids.contains($0.key) }
+        let openPaths = Set(codexInfoCache.values.flatMap { $0.map(\.rolloutPath) })
+        codexLifecycleCache = codexLifecycleCache.filter { openPaths.contains($0.key) }
         return (alive, ttys)
     }
 
-    // lsof the codex pid → its open rollout jsonl (→ session uuid). The
-    // process cwd is only a fallback: IDE-hosted ACP agents execute from their
-    // installation cache, while session_meta keeps the actual project cwd.
-    private func codexLsof(pid: Int) -> (sessionId: String, cwd: String, rolloutPath: String)? {
+    // lsof the codex pid → all of its open rollout jsonl files. The process cwd
+    // is only a fallback: Desktop/app-server processes run from `/`, while
+    // session_meta retains each task's actual project cwd.
+    private func codexLsof(pid: Int) -> [CodexOpenRollout]? {
         guard let out = runShell(["/usr/sbin/lsof", "-p", String(pid), "-Fn"]) else { return nil }
-        var sessionId: String?
-        var rolloutPath: String?
         var cwd = ""
         var isCwd = false
         for line in out.split(separator: "\n") {
@@ -467,23 +510,41 @@ final class TerminalTracker: NSObject {
             guard s.hasPrefix("n") else { continue }
             let path = String(s.dropFirst())
             if isCwd { cwd = path }
-            if path.contains("/.codex/sessions/"), path.hasSuffix(".jsonl"),
-               let name = path.components(separatedBy: "/").last {
-                sessionId = String(name.dropLast(6).suffix(36))   // strip ".jsonl"
-                rolloutPath = path
-            }
         }
-        guard let sid = sessionId, let rolloutPath else { return nil }
-        let projectCwd = Self.codexSessionCwd(at: rolloutPath) ?? cwd
-        return (sid, projectCwd, rolloutPath)
+        return Self.codexRolloutPaths(inLsofOutput: out).compactMap { path in
+            let filename = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            let sid = String(filename.suffix(36))
+            guard SessionID.isValid(sid) else { return nil }
+            let metadata = Self.codexSessionMetadata(at: path)
+            return CodexOpenRollout(
+                sessionId: sid,
+                cwd: metadata.cwd ?? cwd,
+                rolloutPath: path,
+                isDesktop: metadata.isDesktop,
+                isInternalSubagent: metadata.isInternalSubagent)
+        }
+    }
+
+    nonisolated static func codexRolloutPaths(inLsofOutput output: String) -> [String] {
+        Array(Set(output.split(separator: "\n").compactMap { raw -> String? in
+            let line = String(raw)
+            guard line.hasPrefix("n") else { return nil }
+            let path = String(line.dropFirst())
+            guard path.contains("/.codex/sessions/"), path.hasSuffix(".jsonl") else {
+                return nil
+            }
+            return path
+        })).sorted()
     }
 
     // Read only the first complete JSONL record. Codex writes session_meta
     // first; bounding this read keeps an untrusted or half-written rollout
     // from making the 1 s tracker load the whole transcript.
-    nonisolated private static func codexSessionCwd(at path: String) -> String? {
+    nonisolated static func codexSessionMetadata(
+        at path: String
+    ) -> (cwd: String?, isDesktop: Bool, isInternalSubagent: Bool) {
         guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path))
-        else { return nil }
+        else { return (nil, false, false) }
         defer { try? handle.close() }
 
         var line = Data()
@@ -497,17 +558,108 @@ final class TerminalTracker: NSObject {
                 break
             }
         }
-        guard !line.isEmpty, line.count <= maxFirstLineBytes else { return nil }
+        guard !line.isEmpty, line.count <= maxFirstLineBytes else {
+            return (nil, false, false)
+        }
 
         struct MetaRecord: Decodable {
             let type: String?
             let payload: Payload?
-            struct Payload: Decodable { let cwd: String? }
+            struct Payload: Decodable {
+                let cwd: String?
+                let originator: String?
+                let threadSource: String?
+            }
         }
-        guard let record = try? JSONDecoder().decode(MetaRecord.self, from: line),
-              record.type == "session_meta",
-              let cwd = record.payload?.cwd, cwd.hasPrefix("/") else { return nil }
-        return cwd
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let record = try? decoder.decode(MetaRecord.self, from: line),
+              record.type == "session_meta" else { return (nil, false, false) }
+        let cwd = record.payload?.cwd.flatMap { $0.hasPrefix("/") ? $0 : nil }
+        let isDesktop = record.payload?.originator?
+            .caseInsensitiveCompare("Codex Desktop") == .orderedSame
+        let isInternalSubagent = record.payload?.threadSource?
+            .caseInsensitiveCompare("subagent") == .orderedSame
+        return (cwd, isDesktop, isInternalSubagent)
+    }
+
+    private func codexBusyStartCached(at path: String) -> Int64? {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let mtime = attrs[.modificationDate] as? Date,
+              let number = attrs[.size] as? NSNumber else { return nil }
+        let size = number.uint64Value
+        if let cached = codexLifecycleCache[path],
+           cached.mtime == mtime, cached.size == size {
+            return cached.busyStart
+        }
+
+        let previous = codexLifecycleCache[path]
+        let lifecycle = Self.codexLifecycle(at: path)
+        let busyStart: Int64?
+        if lifecycle.found {
+            busyStart = lifecycle.busyStart
+        } else if let previous, size >= previous.size {
+            // A very large response_item can push task_started outside the
+            // bounded tail. Preserve the known in-flight turn until an actual
+            // task_complete record arrives.
+            busyStart = previous.busyStart
+        } else if Date().timeIntervalSince(mtime) < 15 {
+            // First observation in the middle of a large active turn. Fresh
+            // appends are enough to call it busy; the exact start replaces
+            // this fallback as soon as a lifecycle marker is visible.
+            busyStart = Int64(mtime.timeIntervalSince1970 * 1000)
+        } else {
+            busyStart = nil
+        }
+        codexLifecycleCache[path] = CodexLifecycleCacheEntry(
+            mtime: mtime, size: size, busyStart: busyStart)
+        return busyStart
+    }
+
+    // Inspect only a bounded tail and return the newest task lifecycle event.
+    // The payload is decoded, rather than byte-matched, because tool output can
+    // legitimately contain strings such as `"type":"task_complete"`.
+    nonisolated static func codexLifecycle(
+        at path: String
+    ) -> (found: Bool, busyStart: Int64?) {
+        guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+        else { return (false, nil) }
+        defer { try? handle.close() }
+        guard let total = try? handle.seekToEnd(), total > 0 else { return (false, nil) }
+        let tailSize: UInt64 = 512 * 1024
+        try? handle.seek(toOffset: total > tailSize ? total - tailSize : 0)
+        guard let tail = try? handle.readToEnd(), !tail.isEmpty else { return (false, nil) }
+
+        struct Record: Decodable {
+            let type: String?
+            let payload: Payload?
+            struct Payload: Decodable {
+                let type: String?
+                let startedAt: Int64?
+            }
+        }
+        let startedSig = Data(#""type":"task_started""#.utf8)
+        let completeSig = Data(#""type":"task_complete""#.utf8)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        for rawLine in tail.split(separator: 0x0a, omittingEmptySubsequences: true).reversed() {
+            let line = Data(rawLine)
+            guard line.range(of: startedSig) != nil || line.range(of: completeSig) != nil,
+                  let record = try? decoder.decode(Record.self, from: line),
+                  record.type == "event_msg" else { continue }
+            switch record.payload?.type {
+            case "task_complete":
+                return (true, nil)
+            case "task_started":
+                guard let raw = record.payload?.startedAt else { return (true, nil) }
+                let milliseconds = raw > 10_000_000_000 ? raw : raw * 1000
+                return (true, milliseconds)
+            default:
+                continue
+            }
+        }
+        return (false, nil)
     }
 
     // MARK: - kitty adapter
@@ -1069,6 +1221,45 @@ final class TerminalTracker: NSObject {
 
     // MARK: - state machine (signal files are keyed by CC session id)
 
+    // Pure half of the verdict, kept separate from the file cleanup/focus
+    // bookkeeping below so every lifecycle signal can be covered by tests.
+    nonisolated static func reducedHookState(signal: String, status: String,
+                                             turnErrored: Bool, located: Bool,
+                                             attended: Bool) -> String {
+        if signal == "error" || (status != "waiting" && status != "busy" && turnErrored) {
+            return attended ? "error_attended" : "error"
+        }
+        if !located {
+            if signal == "needs_permission" || status == "waiting" {
+                return "needs_permission"
+            }
+            if signal == "thinking" || status == "busy" { return "thinking" }
+            if signal == "done" { return "done" }
+            return "idle"
+        }
+        if status == "waiting" || signal == "needs_permission" {
+            return "needs_permission"
+        }
+        if signal == "thinking" || signal == "done" { return signal }
+        if status == "busy" { return "thinking" }
+        if status == "idle" && !attended { return "done" }
+        return "idle"
+    }
+
+    nonisolated static func reducedCodexState(signal: String, status: String,
+                                              turnErrored: Bool,
+                                              attended: Bool) -> String {
+        // A terminal rollout error ends the turn even if task_started remains
+        // the newest lifecycle marker. A live approval still wins so its action
+        // is not hidden behind the eventual error badge.
+        if turnErrored && status != "waiting" {
+            return attended ? "error_attended" : "error"
+        }
+        return reducedHookState(
+            signal: signal, status: status, turnErrored: false,
+            located: false, attended: attended)
+    }
+
     private func computeState(sid: String, status: String,
                               statusUpdatedAt: Int64?,
                               turnErrored: Bool,
@@ -1091,12 +1282,12 @@ final class TerminalTracker: NSObject {
 
         // Same staleness, without a status to catch it: Claude Code has no
         // "permission granted" event, so needs_permission stands until the next
-        // signal — and for an approved tool that is PostToolUse, i.e. when the
-        // tool *finishes*. A `sleep 570` therefore read as a permission request
-        // for nine minutes. A `-p` / SDK-CLI session writes no status at all, so
-        // its running tool is the only witness that the prompt was answered. The
-        // signal file is left alone: it is the hook's to clear, and the request
-        // may still be live for the next tool.
+        // signal — and the next lifecycle repair is PostToolBatch, i.e. after
+        // the approved batch *finishes*. A `sleep 570` would otherwise read as
+        // a permission request for nine minutes. A `-p` / SDK-CLI session
+        // writes no status at all, so its running tool is the only witness that
+        // the prompt was answered. The signal file is left alone: it is the
+        // hook's to clear, and the request may still be live for the next tool.
         if status.isEmpty && sig == "needs_permission" && toolRunning {
             sig = "thinking"
         }
@@ -1126,49 +1317,18 @@ final class TerminalTracker: NSObject {
             }
         }
 
-        // A terminal API/stream failure ended the turn and needs the same kind
-        // of user reaction as a completed step. Keep its distinct Error label,
-        // but let navigation through EpiScope acknowledge its amber alarm.
-        if status != "waiting" && status != "busy" && turnErrored {
-            return errorState(sid: sid)
-        }
-
-        if !located {
-            if sig == "needs_permission" || status == "waiting" { return "needs_permission" }
-            if sig == "thinking" || status == "busy" { return "thinking" }
-            // A Stop hook is a fact the session reported, and it can be cleared
-            // without focus: opening the session through EpiScope deletes the
-            // signal, and the next turn overwrites it. What must not happen for
-            // a session with no focus signal is *deriving* done from an idle
-            // status — that guess has nothing to delete, so it would stick.
-            //
-            // A JetBrains-hosted session is exactly this case (ancestry finds
-            // its app, no adapter finds its window), and it spent a long time
-            // reporting Idle when the turn had actually finished.
-            if sig == "done" { return "done" }
-            return "idle"
-        }
-
         // Once CC goes busy again, an old "attended" mark is no longer
         // relevant — the next idle should re-show done.
         if status == "busy" {
             try? fm.removeItem(atPath: attPath)
         }
 
-        var state: String
-        if status == "waiting" || sig == "needs_permission" {
-            state = "needs_permission"
-        } else if sig == "thinking" || sig == "done" {
-            state = sig
-        } else if status == "busy" {
-            state = "thinking"
-        } else if status == "idle" && !fm.fileExists(atPath: attPath) {
-            state = "done"
-        } else {
-            state = "idle"
-        }
+        var state = Self.reducedHookState(
+            signal: sig, status: status, turnErrored: turnErrored,
+            located: located, attended: fm.fileExists(atPath: attPath))
+        if !located { return state }
 
-        if focused && state != "needs_permission" && state != "error" {
+        if focused && state != "needs_permission" && !state.hasPrefix("error") {
             // Acknowledge only a completed step. Looking at a permission or
             // question request is not the same as answering it.
             if sig == "done" {
@@ -1180,10 +1340,29 @@ final class TerminalTracker: NSObject {
         return state
     }
 
-    private func errorState(sid: String) -> String {
-        FileManager.default.fileExists(atPath: stateDir + "/attended-" + sid)
-            ? "error_attended"
-            : "error"
+    private func computeCodexState(sid: String, status: String,
+                                   turnErrored: Bool, focused: Bool) -> String {
+        let fm = FileManager.default
+        let sigPath = stateDir + "/sig-" + sid
+        let attPath = stateDir + "/attended-" + sid
+        let signal = (try? String(contentsOfFile: sigPath, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if status == "busy" {
+            try? fm.removeItem(atPath: attPath)
+        }
+
+        var state = Self.reducedCodexState(
+            signal: signal, status: status, turnErrored: turnErrored,
+            attended: fm.fileExists(atPath: attPath))
+        // Do not hide a running Codex turn merely because its terminal is
+        // focused. Only a completed Stop signal is focus-acknowledgeable.
+        if focused && state == "done" {
+            try? fm.removeItem(atPath: sigPath)
+            Self.createOwnFile(atPath: attPath, contents: nil)
+            state = "idle"
+        }
+        return state
     }
 
     // The index knows each session's ai-title (which Claude uses as the Ghostty
@@ -1214,9 +1393,10 @@ final class TerminalTracker: NSObject {
     // The user opened this session's home via EpiScope. Window focus can't
     // always be detected (notably the Claude desktop app), so acknowledge
     // explicitly: record the attended mark and wipe a pending `done` signal so
-    // Finished or Error attention clears on the next tick. Permission/question
-    // requests are not acknowledged by navigation; they remain active until CC
-    // leaves waiting.
+    // Finished clears on the next tick. Error keeps its attended state for
+    // notification deduplication and continues blinking in the menu bar.
+    // Permission/question requests are not acknowledged by navigation; they
+    // remain active until CC leaves waiting.
     func acknowledge(sessionId sid: String) {
         // The id names two files here, one of which we delete. It reaches us
         // from the session index (a transcript filename) as well as from a

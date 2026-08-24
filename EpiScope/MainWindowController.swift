@@ -67,6 +67,11 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
     // Pending fade-out of the whole-message wash applied when jumping from search.
     private var messageWashFade: DispatchWorkItem?
     private var transcriptCurrentMatch: Int = -1
+    // Context-menu rename edits the visible title cell in place. Keep the
+    // field identity so routine live/index repaints do not overwrite text while
+    // the field editor is active.
+    private var renamingSessionId: String?
+    private weak var renamingField: NSTextField?
 
     private let outlineView = CenteredOutlineView()
     private let chartView = TokenChartView()
@@ -149,9 +154,6 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
     // Non-nil while the window is in transcript-detail mode for that
     // session. setMode() flips view visibility based on this.
     private var detailEntry: SessionIndexEntry?
-    // Set by AppDelegate: opens the Reports window's New Analysis sheet
-    // seeded with the given session (keeps this controller decoupled
-    // from the reports window).
     // Insights is a fleet-level mode embedded in this window (à la deep search),
     // never tied to a selected session — see enterInsights().
 
@@ -547,7 +549,8 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
         chartView.seriesLabel = { [weak self] key in
             guard let self else { return key }
             if let entry = allEntries.first(where: { $0.sessionId == key }) {
-                let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let title = entry.displayTitle
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !title.isEmpty else { return entry.folderName }
                 // Only the AI-written title is clipped. The project is what
                 // identifies the row, and it is short — spending the budget on
@@ -756,7 +759,10 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
         // room at the edges) — what Activity Monitor ships on current
         // macOS. The hand-painted zebra still spans the full row.
         outlineView.style = .inset
-        outlineView.allowsMultipleSelection = false
+        // Multi-selection feeds the Analyze Sessions dropdown (ad-hoc insights
+        // over the picked rows). Single-session actions keep resolving through
+        // actionSession(), i.e. the last-selected row.
+        outlineView.allowsMultipleSelection = true
         // So clicking on empty space below the rows clears the chart
         // highlight back to the all-sessions view.
         outlineView.allowsEmptySelection = true
@@ -972,7 +978,7 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
             kept = kept.filter { $0.lastActivity >= start }
         }
         allEntries = kept
-        clearedIds = Set(raw.compactMap(\.clearedFromSessionId))
+        clearedIds = SessionIndex.effectiveClearedSessionIds(in: raw)
         claudeEffort = Self.readClaudeEffort()
         applyFilter()
     }
@@ -996,6 +1002,8 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
             if let brushed, !brushed.contains(e.sessionId) { return false }
             if term.isEmpty { return true }
             return e.relativePath.lowercased().contains(term)
+                || (e.localName?.lowercased().contains(term) ?? false)
+                || (e.name?.lowercased().contains(term) ?? false)
                 || (e.title?.lowercased().contains(term) ?? false)
                 || (e.promptPreview?.lowercased().contains(term) ?? false)
                 || e.sessionId.lowercased().contains(term)
@@ -1018,14 +1026,14 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
             adoptEntriesById(from: newRoots)
         } else {
             // NSOutlineView resets selection on reloadData. Remember
-            // the selected sessionId so the background indexer's
+            // the selected sessionIds so the background indexer's
             // progressive refreshes don't keep wiping the user's
             // selection mid-click.
-            let previouslySelected = selectedSession()?.sessionId
+            let previouslySelected = selectedSessionIds()
             rootNodes = newRoots
             outlineView.reloadData()
             restoreExpansionState()
-            restoreSelection(sessionId: previouslySelected)
+            restoreSelection(sessionIds: previouslySelected)
         }
 
         refreshStatusLabel()
@@ -1245,14 +1253,14 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
                     guard let old = kid.session, let new = fresh[old.sessionId],
                           old != new else { continue }
                     kid.kind = .session(new)
-                    dirtyNodes.append(kid)
+                    if old.sessionId != renamingSessionId { dirtyNodes.append(kid) }
                     childChanged = true
                 }
                 // The group row aggregates its children, so repaint it too.
                 if childChanged { dirtyNodes.append(node) }
             } else if let old = node.session, let new = fresh[old.sessionId], old != new {
                 node.kind = .session(new)
-                dirtyNodes.append(node)
+                if old.sessionId != renamingSessionId { dirtyNodes.append(node) }
             }
         }
         guard !dirtyNodes.isEmpty else { return }
@@ -1270,33 +1278,47 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
         )
     }
 
-    // Walks the rebuilt tree to find the node whose session id matches
-    // and re-selects it. Expands the parent group first when grouped.
-    private func restoreSelection(sessionId: String?) {
-        guard let sessionId else { return }
-        for node in rootNodes {
-            if let s = node.session, s.sessionId == sessionId {
-                let row = outlineView.row(forItem: node)
-                if row >= 0 {
-                    outlineView.selectRowIndexes(IndexSet(integer: row),
-                                                 byExtendingSelection: false)
-                }
-                return
+    // The ids of every selected session row (group headers contribute nothing:
+    // a restored group selection would need its row, not its members).
+    private func selectedSessionIds() -> Set<String> {
+        var out = Set<String>()
+        for row in outlineView.selectedRowIndexes {
+            if let node = outlineView.item(atRow: row) as? OutlineNode,
+               let s = node.session {
+                out.insert(s.sessionId)
             }
+        }
+        return out
+    }
+
+    // Walks the rebuilt tree and re-selects every session that was selected
+    // before the reload. Expands a parent group first when grouped, so its
+    // children have rows to select. Expanding only grows the rows below the
+    // group, so rows collected earlier in the walk stay valid.
+    private func restoreSelection(sessionIds: Set<String>) {
+        guard !sessionIds.isEmpty else { return }
+        var rows = IndexSet()
+        for node in rootNodes {
+            if let s = node.session, sessionIds.contains(s.sessionId) {
+                let row = outlineView.row(forItem: node)
+                if row >= 0 { rows.insert(row) }
+                continue
+            }
+            guard node.children.contains(where: { child in
+                child.session.map { sessionIds.contains($0.sessionId) } ?? false
+            }) else { continue }
+            bulkUpdate = true
+            outlineView.expandItem(node)
+            bulkUpdate = false
             for child in node.children {
-                if let s = child.session, s.sessionId == sessionId {
-                    bulkUpdate = true
-                    outlineView.expandItem(node)
-                    bulkUpdate = false
+                if let s = child.session, sessionIds.contains(s.sessionId) {
                     let row = outlineView.row(forItem: child)
-                    if row >= 0 {
-                        outlineView.selectRowIndexes(IndexSet(integer: row),
-                                                     byExtendingSelection: false)
-                    }
-                    return
+                    if row >= 0 { rows.insert(row) }
                 }
             }
         }
+        guard !rows.isEmpty else { return }
+        outlineView.selectRowIndexes(rows, byExtendingSelection: false)
     }
 
     // Bring the window forward, show the (unfiltered) session list, and select +
@@ -2020,6 +2042,10 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
             source = Self.offlineSourceIcon
         } else if isDesktopSession(entry) {
             source = Self.claudeDesktopIcon
+        } else if entry.isCodexDesktop {
+            source = Self.codexDesktopIcon
+        } else if entry.isRemcodeSession {
+            source = Self.remcodeIcon
         } else if let term = monitor.terminalKinds[entry.sessionId] {
             source = Self.terminalIcon(
                 for: term, bundleId: monitor.hostBundleIds[entry.sessionId])
@@ -2062,7 +2088,9 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
     private func openSessionHome(_ entry: SessionIndexEntry) {
         TerminalIntegration.openSession(
             sessionId: entry.sessionId,
-            claudeDesktopSessionId: claudeDesktopRouteId(entry))
+            claudeDesktopSessionId: claudeDesktopRouteId(entry),
+            isCodexDesktop: entry.isCodexDesktop,
+            isRemcode: entry.isRemcodeSession)
     }
 
     func outlineViewItemDidExpand(_ notification: Notification) {
@@ -2184,6 +2212,14 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
     private func sessionCell(for entry: SessionIndexEntry, node: OutlineNode, columnId id: NSUserInterfaceItemIdentifier) -> NSView? {
         let parked = parkedIds.contains(entry.sessionId)
         let cell = (outlineView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? makeTextCell(id: id)
+        if cell === renamingField, renamingSessionId == entry.sessionId {
+            return cell
+        }
+        cell.isEditable = false
+        cell.isSelectable = false
+        cell.drawsBackground = false
+        cell.backgroundColor = .clear
+        cell.delegate = nil
         cell.alignment = .left
         cell.font = .systemFont(ofSize: NSFont.systemFontSize)
         cell.textColor = .labelColor
@@ -2225,6 +2261,9 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
                 && SessionSourceStore.shared.isOffline(sourceID: entry.sourceID) {
                 view.image = Self.offlineSourceIcon
                 view.toolTip = "Cached session · source unavailable"
+            } else if entry.isRemcodeSession {
+                view.image = Self.remcodeIcon
+                view.toolTip = "Remcode"
             } else if isNonInteractive(entry) {
                 // Launched with -p / driven over the SDK (entrypoint "sdk-cli"):
                 // never had an interactive terminal. A "-p" badge in place of a
@@ -2235,6 +2274,9 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
             } else if isDesktopSession(entry) {
                 // Claude desktop has no terminal — show the app's icon.
                 view.image = Self.claudeDesktopIcon
+            } else if entry.isCodexDesktop {
+                view.image = Self.codexDesktopIcon
+                view.toolTip = "Codex Desktop"
             } else if let term = monitor.terminalKinds[entry.sessionId] {
                 // The tracker publishes all live Claude and Codex processes,
                 // while `liveSessions` contains only the subset relevant to
@@ -2285,11 +2327,9 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
             }
             let trackerState = monitor.kittyStates[entry.sessionId]
             if trackerState == "error" || trackerState == "error_attended" {
-                // Attention is carried by the menu-bar alarm; the table keeps
-                // the Error badge itself neutral before and after acknowledgment.
                 badge.configure(text: "Error",
-                                color: .labelColor,
-                                background: nil)
+                                color: .black,
+                                background: NSColor.systemYellow.withAlphaComponent(0.85))
             } else if let live = monitor.liveSessions[entry.sessionId] {
                 if live.isWaiting {
                     badge.configure(text: "Waiting",
@@ -2346,11 +2386,14 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
             // is hidden while grouping (see applyGroupingColumns).
             let dim = hasNoTerminal(entry)
             if groupByDir {
-                let raw = (entry.name ?? entry.title ?? entry.promptPreview ?? "")
+                let raw = entry.displayTitle
                     .components(separatedBy: .whitespacesAndNewlines)
                     .filter { !$0.isEmpty }.joined(separator: " ")
                 cell.stringValue = raw.isEmpty ? "—" : raw
                 cell.textColor = raw.isEmpty || dim ? .secondaryLabelColor : .labelColor
+                if entry.localName != nil {
+                    cell.toolTip = "Original title: \(entry.originalDisplayTitle)"
+                }
             } else {
                 cell.stringValue = entry.folderName
                 cell.textColor = dim ? .secondaryLabelColor : .labelColor
@@ -2379,7 +2422,7 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
                     + "\nWhat it shows here is what it spent that nobody else did."
                 return cell
             }
-            let raw = entry.title ?? entry.promptPreview ?? ""
+            let raw = entry.displayTitle
             // Collapse all interior whitespace (incl. newlines, tabs)
             // into single spaces so a multi-line user prompt renders
             // as one tidy line in the column.
@@ -2389,6 +2432,9 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
                 .joined(separator: " ")
             cell.stringValue = oneLine.isEmpty ? "—" : oneLine
             cell.textColor = hasNoTerminal(entry) ? .secondaryLabelColor : .labelColor
+            if entry.localName != nil {
+                cell.toolTip = "Original title: \(entry.originalDisplayTitle)"
+            }
         case ColumnID.model:
             let pretty = entry.model.map(Self.prettyModelName) ?? "—"
             // Effort: Codex records it per-session (turn_context); Claude
@@ -2497,6 +2543,25 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
         return i
     }()
 
+    // Codex rollouts do not retain live process ancestry after the app closes,
+    // but session_meta does retain their Desktop origin. Keep the app identity
+    // visible for historical tasks too.
+    private static let codexDesktopIcon: NSImage? = {
+        let i = appIcon(bundleId: "com.openai.codex")
+            ?? NSImage(systemSymbolName: "macwindow", accessibilityDescription: "Codex Desktop")
+        i?.size = NSSize(width: 16, height: 16)
+        return i
+    }()
+
+    // Remcode SDK sessions have no terminal, but do have an exact app route.
+    // Use the host app identity instead of the generic non-interactive badge.
+    private static let remcodeIcon: NSImage? = {
+        let i = appIcon(bundleId: "app.RemCode.mac")
+            ?? NSImage(systemSymbolName: "macwindow", accessibilityDescription: "Remcode")
+        i?.size = NSSize(width: 16, height: 16)
+        return i
+    }()
+
     // A live session EpiScope can't attribute to any terminal — a detached /
     // headless background task (e.g. a forked bg session adopted by Claude's
     // daemon). Distinct from the generic-terminal fallback so the fleet view
@@ -2577,6 +2642,7 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
     private func hasNoTerminal(_ entry: SessionIndexEntry) -> Bool {
         !isNonInteractive(entry)
             && !isDesktopSession(entry)
+            && !entry.isCodexDesktop
             && monitor.terminalKinds[entry.sessionId] == nil
     }
 
@@ -2756,8 +2822,45 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
         clickedSession() ?? detailEntry ?? selectedSession()
     }
 
+    // Every session in the multi-selection; a selected group header stands
+    // for all its children. Empty when nothing is selected.
+    private func selectedScopeSessions() -> [SessionIndexEntry] {
+        var out: [SessionIndexEntry] = []
+        var seen = Set<String>()
+        for row in outlineView.selectedRowIndexes {
+            guard let node = outlineView.item(atRow: row) as? OutlineNode else { continue }
+            let sessions = node.session.map { [$0] } ?? node.children.compactMap(\.session)
+            for s in sessions where !s.isTemporary && seen.insert(s.sessionId).inserted {
+                out.append(s)
+            }
+        }
+        return out
+    }
+
+    // What an ad-hoc analysis covers: the picked rows, or — with nothing
+    // selected — everything the table currently shows, so a brushed range or
+    // a filter can be questioned without hand-picking every row first.
+    private func analysisScopeSessions() -> [SessionIndexEntry] {
+        let selected = selectedScopeSessions()
+        return selected.isEmpty ? filteredEntries.filter { !$0.isTemporary } : selected
+    }
+
     // Right-click row menu. Items act on the clicked row (clickedSession);
     // validateMenuItem disables them on group headers / empty space.
+    private lazy var renameMenuItem: NSMenuItem = {
+        let item = NSMenuItem(title: "Rename…",
+                              action: #selector(renameClickedSession), keyEquivalent: "")
+        item.target = self
+        return item
+    }()
+    private lazy var restoreTitleMenuItem: NSMenuItem = {
+        let item = NSMenuItem(title: "Restore Original Title",
+                              action: #selector(restoreClickedSessionTitle), keyEquivalent: "")
+        item.target = self
+        return item
+    }()
+    private let renameSeparator = NSMenuItem.separator()
+
     // Shown only for a session that has lost its parent (no terminal EpiScope
     // can focus) — see menuNeedsUpdate. Copies a shell command that reopens it.
     private lazy var resumeMenuItem: NSMenuItem = {
@@ -2789,6 +2892,9 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
     private func makeRowContextMenu() -> NSMenu {
         let menu = NSMenu()
         menu.delegate = self
+        menu.addItem(renameMenuItem)
+        menu.addItem(restoreTitleMenuItem)
+        menu.addItem(renameSeparator)
         let reveal = NSMenuItem(title: "Reveal Transcript in Finder",
                                 action: #selector(revealTranscriptInFinder), keyEquivalent: "")
         reveal.target = self
@@ -2805,12 +2911,19 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        // Two menus share this delegate; the row one's logic reads the clicked
-        // session, which a header click does not have.
+        // Three menus share this delegate; the row one's logic reads the
+        // clicked session, which the other two do not have.
         if menu === columnsMenu {
             rebuildColumnsMenu(menu)
             return
         }
+        if menu === analyzeSessionsMenu {
+            rebuildAnalyzeSessionsMenu(menu)
+            return
+        }
+        let clicked = clickedSession()
+        restoreTitleMenuItem.isHidden = clicked?.localName == nil
+        renameSeparator.isHidden = clicked == nil
         // Copy Resume Command and Delete apply to any CLI-owned Claude / Codex
         // session (not the app-managed Claude desktop store).
         let cli = clickedSession().map(isCliSession) ?? false
@@ -2823,6 +2936,75 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
         // the menu a different shape each time it opens. validateMenuItem
         // decides enablement.
         stopMenuItem.isHidden = !cli
+    }
+
+    @objc private func renameClickedSession() {
+        guard let entry = clickedSession(), outlineView.clickedRow >= 0 else {
+            NSSound.beep()
+            return
+        }
+        let columnId = groupByDir ? ColumnID.directory : ColumnID.title
+        guard let column = outlineView.tableColumn(withIdentifier: columnId),
+              !column.isHidden,
+              let columnIndex = outlineView.tableColumns.firstIndex(of: column)
+        else {
+            NSSound.beep()
+            return
+        }
+
+        let row = outlineView.clickedRow
+        outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        guard let field = outlineView.view(
+            atColumn: columnIndex, row: row, makeIfNecessary: true) as? NSTextField
+        else {
+            NSSound.beep()
+            return
+        }
+
+        renamingSessionId = entry.sessionId
+        renamingField = field
+        field.delegate = self
+        field.stringValue = entry.displayTitle
+        field.isEditable = true
+        field.isSelectable = true
+        field.drawsBackground = true
+        field.backgroundColor = .textBackgroundColor
+        field.textColor = .textColor
+        field.focusRingType = .exterior
+        window?.makeFirstResponder(field)
+        field.selectText(nil)
+    }
+
+    @objc private func restoreClickedSessionTitle() {
+        guard let entry = clickedSession(), entry.localName != nil else { return }
+        indexer.setLocalName(nil, for: entry.sessionId)
+        applyFilter(forceReorder: true)
+    }
+
+    func controlTextDidEndEditing(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField,
+              field === renamingField,
+              let sessionId = renamingSessionId else { return }
+        let movement = notification.userInfo?["NSTextMovement"] as? Int
+        let cancelled = movement == NSTextMovement.cancel.rawValue
+        let value = cancelled ? nil : field.stringValue
+
+        renamingSessionId = nil
+        renamingField = nil
+        field.delegate = nil
+        field.isEditable = false
+        field.isSelectable = false
+        field.drawsBackground = false
+        field.backgroundColor = .clear
+        field.focusRingType = .none
+
+        if !cancelled {
+            indexer.setLocalName(value, for: sessionId)
+        }
+        // Also restores the old text after Esc or a no-op edit. A real rename
+        // publishes through the indexer first; this pass then reapplies sorting
+        // if Title is the active sort key.
+        applyFilter(forceReorder: !cancelled)
     }
 
     // Stoppable: a session of ours that is running right now, under a pid we
@@ -2919,7 +3101,7 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
             performStop(entry, identity: identity, transcriptURL: transcriptURL)
             return
         }
-        let name = entry.name ?? entry.title ?? entry.folderName
+        let name = entry.displayTitle
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Stop “\(name)”?"
@@ -3061,7 +3243,7 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
         SessionControl.waitForExit(identity, timeout: 5) { [weak self] exited in
             guard let self else { return }
             guard exited else {
-                self.reportStopFailed(name: entry.name ?? entry.title ?? entry.folderName)
+                self.reportStopFailed(name: entry.displayTitle)
                 return
             }
             self.performDelete(entry, url: url)
@@ -3128,6 +3310,94 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
         enterInsights(retro: entry)
     }
 
+    // MARK: - Ad-hoc analysis (Analyze Sessions dropdown)
+
+    // Rebuilt on every open (menuNeedsUpdate) so the scope line names what a
+    // run would cover right now.
+    private lazy var analyzeSessionsMenu: NSMenu = {
+        let menu = NSMenu()
+        menu.delegate = self
+        return menu
+    }()
+
+    private func rebuildAnalyzeSessionsMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let header = NSMenuItem(title: analysisScopeMenuTitle(),
+                                action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        menu.addItem(.separator())
+        let done = NSMenuItem(title: "What Was Done",
+                              action: #selector(runWhatWasDoneOnScope), keyEquivalent: "")
+        done.target = self
+        menu.addItem(done)
+        let ask = NSMenuItem(title: "Ask a Question…",
+                             action: #selector(askAboutScope), keyEquivalent: "")
+        ask.target = self
+        menu.addItem(ask)
+    }
+
+    private func analysisScopeMenuTitle() -> String {
+        let selected = selectedScopeSessions()
+        let scope = selected.isEmpty ? analysisScopeSessions() : selected
+        guard !scope.isEmpty else { return "No sessions" }
+        var label = selected.isEmpty
+            ? "All \(scope.count) shown"
+            : "\(scope.count) selected"
+        label += scope.count == 1 ? " session" : " sessions"
+        if let range = chartSelection?.range {
+            label += " · " + Self.scopeRangeFormatter.string(
+                from: range.lowerBound, to: range.upperBound)
+        }
+        return label
+    }
+
+    private static let scopeRangeFormatter: DateIntervalFormatter = {
+        let f = DateIntervalFormatter()
+        f.dateTemplate = "MMMd HH:mm"
+        return f
+    }()
+
+    @objc private func runWhatWasDoneOnScope() {
+        let scope = analysisScopeSessions()
+        guard !scope.isEmpty else { NSSound.beep(); return }
+        let range = chartSelection?.range
+        enterInsights()
+        reportsWC.runWhatWasDone(entries: scope, range: range)
+    }
+
+    @objc private func askAboutScope() {
+        let scope = analysisScopeSessions()
+        guard !scope.isEmpty, let window else { NSSound.beep(); return }
+        // Captured before the sheet: entering Insights on OK clears the
+        // table's selection state this scope was read from.
+        let range = chartSelection?.range
+
+        let alert = NSAlert()
+        alert.messageText = scope.count == 1
+            ? "Ask about this session"
+            : "Ask about \(scope.count) sessions"
+        alert.informativeText = "Answered locally from these sessions' "
+            + "transcripts. The report is saved to Insights."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 24))
+        field.placeholderString = "e.g. Why did the release build break?"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "Ask")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            let question = field.stringValue
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !question.isEmpty else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.enterInsights()
+                self.reportsWC.runQuestion(question, entries: scope, range: range)
+            }
+        }
+    }
+
     @objc private func showInsights() { enterInsights() }
 
     // Fleet Insights, embedded in this window. An optional per-session retro
@@ -3154,6 +3424,12 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(renameClickedSession) {
+            return clickedSession() != nil
+        }
+        if item.action == #selector(restoreClickedSessionTitle) {
+            return clickedSession()?.localName != nil
+        }
         if item.action == #selector(revealTranscriptInFinder)
             || item.action == #selector(analyzeClickedSession) {
             return clickedSession() != nil
@@ -3164,6 +3440,10 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
         }
         if item.action == #selector(stopClickedSession) {
             return clickedSession().map(canStop) ?? false
+        }
+        if item.action == #selector(runWhatWasDoneOnScope)
+            || item.action == #selector(askAboutScope) {
+            return !analysisScopeSessions().isEmpty
         }
         return true
     }
@@ -3241,7 +3521,7 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
         detailEntry = entry
         // Title bar keeps the directory; the session title goes in the
         // subtitle below it (mirrors the list-mode title/subtitle split).
-        let sessionTitle = entry.name ?? entry.title ?? entry.folderName
+        let sessionTitle = entry.displayTitle
         window?.title = entry.relativePath
         window?.subtitle = sessionTitle
         windowMode = .details
@@ -3499,6 +3779,8 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
         // has no live cc-states entry. Other providers still need a tracked
         // host; detached sessions drill into their transcript.
         if claudeDesktopRouteId(entry) != nil
+            || entry.isCodexDesktop
+            || entry.isRemcodeSession
             || monitor.terminalKinds[entry.sessionId] != nil {
             let pb = NSPasteboard.general
             pb.clearContents()
@@ -3546,6 +3828,7 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
         for row in visible.location..<(visible.location + visible.length) {
             guard let node = outlineView.item(atRow: row) as? OutlineNode,
                   let sid = node.session?.sessionId else { continue }
+            if sid == renamingSessionId { continue }
             let composite = liveComposite(sid, waitingIds: waitingIds)
             if lastRenderedLive[sid] != composite {
                 lastRenderedLive[sid] = composite
@@ -4177,10 +4460,20 @@ extension NSToolbarItem.Identifier {
     static let deepSearch = NSToolbarItem.Identifier("episcope.deepSearch")
     static let deepSearchField = NSToolbarItem.Identifier("episcope.deepSearchField")
     static let analyze = NSToolbarItem.Identifier("episcope.analyze")
+    static let analyzeSessions = NSToolbarItem.Identifier("episcope.analyzeSessions")
     static let copyResume = NSToolbarItem.Identifier("episcope.copyResume")
     static let revealFinder = NSToolbarItem.Identifier("episcope.revealFinder")
     static let analyzeSession = NSToolbarItem.Identifier("episcope.analyzeSession")
     static let deleteSession = NSToolbarItem.Identifier("episcope.deleteSession")
+}
+
+// NSToolbar auto-validates only items that carry an action; a menu-only item
+// would stay enabled over an empty table, so it asks its owner instead.
+private final class ScopeMenuToolbarItem: NSMenuToolbarItem {
+    var isEnabledWhen: (() -> Bool)?
+    override func validate() {
+        isEnabled = isEnabledWhen?() ?? true
+    }
 }
 
 extension MainWindowController: NSToolbarDelegate, NSToolbarItemValidation {
@@ -4228,7 +4521,8 @@ extension MainWindowController: NSToolbarDelegate, NSToolbarItemValidation {
         // selection group and only appear when grouping by directory.
         // Insights is fleet-level, so it belongs in the trailing global-actions
         // island with full search rather than beside session-scoped actions.
-        var ids: [NSToolbarItem.Identifier] = [.reindex, .space, .copySession, .messages, .openTerminal]
+        var ids: [NSToolbarItem.Identifier] = [.reindex, .space, .copySession, .messages,
+                                               .openTerminal, .analyzeSessions]
         if groupByDir { ids += [.collapseAll, .expandAll] }
         ids += [.flexibleSpace, .chartMode, .flexibleSpace, .analyze, .deepSearch, .search]
         return ids
@@ -4243,8 +4537,9 @@ extension MainWindowController: NSToolbarDelegate, NSToolbarItemValidation {
         itemForItemIdentifier id: NSToolbarItem.Identifier,
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
-        // Insights mode reuses the reports window's toolbar items (run, Lab,
-        // ask, delete/reveal/copy); only Back is ours.
+        // Insights mode defers to the reports controller for its items; today
+        // it vends none on purpose (runs are managed from the list's context
+        // menu), so the mode's toolbar is just Back.
         if toolbar === insightsToolbar, id != .back {
             return reportsWC.toolbar(toolbar, itemForItemIdentifier: id,
                                      willBeInsertedIntoToolbar: flag)
@@ -4292,6 +4587,22 @@ extension MainWindowController: NSToolbarDelegate, NSToolbarItemValidation {
         case .deepSearch:
             return actionItem(id, symbol: "text.magnifyingglass",
                               label: "Deep search (full text)", action: #selector(openDeepSearch))
+        case .analyzeSessions:
+            // A dropdown, not a one-shot action: the whole button opens the
+            // menu, and the item validates itself against the current scope
+            // (see ScopeMenuToolbarItem).
+            let item = ScopeMenuToolbarItem(itemIdentifier: id)
+            item.image = Self.toolbarSymbol("wand.and.stars",
+                                            accessibilityDescription: "Analyze sessions")
+            item.label = "Analyze sessions"
+            item.toolTip = "Ad-hoc insights over the selected sessions"
+            item.showsIndicator = true
+            item.menu = analyzeSessionsMenu
+            item.isBordered = true
+            item.isEnabledWhen = { [weak self] in
+                self.map { !$0.analysisScopeSessions().isEmpty } ?? false
+            }
+            return item
         case .analyze:
             let item = NSToolbarItem(itemIdentifier: id)
             item.label = "Insights"
@@ -4331,10 +4642,12 @@ extension MainWindowController: NSToolbarDelegate, NSToolbarItemValidation {
         case .messages:
             return detailEntry == nil && selectedSession() != nil
         case .openTerminal:
-            // Claude App can address an indexed historical session directly;
-            // other providers require a live host from cc-states.json.
+            // Desktop apps can address indexed historical sessions directly;
+            // terminal-hosted providers require a live cc-states entry.
             guard let s = actionSession() else { return false }
             return !s.isExternalSource && (claudeDesktopRouteId(s) != nil
+                || s.isCodexDesktop
+                || s.isRemcodeSession
                 || monitor.terminalKinds[s.sessionId] != nil
             )
         default:

@@ -19,9 +19,10 @@ memory, and cache.
 |---|---|---|---|
 | `~/.claude/sessions/<pid>.json` | pid, sessionId, cwd, entrypoint, status, updatedAt, `jobId` / `parkedJobId` | `SessionStore` (shared) → `SessionMonitor`, `TerminalTracker`, `ParkedSessions` | the list of live CC sessions, their status and cwd; the only place a ⌃B-parked session names the background job that continued it |
 | `~/.claude/projects/<encoded-cwd>/<sessionId>.jsonl` | transcript (assistant records with usage, structuredPatch, cwd, gitBranch) | `SessionIndexer` (deepScan), `TokenChartView`, `LimitChart`, `SessionTimeline` (details), `TerminalTracker` (mtime-gated tail) | tokens, cost, changed lines, model; per-session aggregates; limit reconstruction; terminal API-error outcome |
-| `~/.claude/state/cc-rate-limits.json` | real 5h / weekly limits (written by Claude's hooks and status line) | `LimitChart` | exact limits when they exist |
-| `~/.claude/state/sig-<sid>`, `attended-<sid>` | hook signals and EpiScope acknowledgments | `SessionMonitor`, `TerminalTracker` (`computeState`) | session state and whether a finished or failed turn has been visited |
+| `~/.claude/state/cc-rate-limits.json` | real 5h / weekly limits captured by the Claude status-line integration | `LimitChart` | exact limits when they exist |
+| `~/.claude/state/sig-<sid>`, `attended-<sid>` | Claude/Codex hook signals and EpiScope acknowledgments | `SessionMonitor`, `TerminalTracker` (`computeState`, `computeCodexState`) | session state and whether a finished or failed turn has been visited |
 | `~/.claude/settings.json` | `effortLevel`, `hooks`, `statusLine` | `MainWindowController` (effort), `ClaudeHooks` (install) | show the effort; check and complete the integration |
+| `~/.codex/hooks.json`, `~/.codex/config.toml` | Codex lifecycle hooks and feature switches | `CodexHooks` | add/check EpiScope's handlers; detect disabled hooks without changing existing handlers, trust records or `notify` |
 | `~/.codex/sessions/**/rollout-*.jsonl` | Codex transcript, cumulative usage and rolling limits | `SessionIndexer`, `TokenChartView`, `LimitChart`, `SessionTimeline` (details), `TerminalTracker` (via `lsof` plus mtime-gated tail) | Codex sessions, token/cost timeline and limits; pid → rollout mapping; terminal error outcome |
 | `~/Library/Application Support/Claude/local-agent-mode-sessions/<acct>/<ws>/local_<uuid>.json` (plus `…/audit.jsonl`) | metadata (`cliSessionId`) and audit log of Claude Desktop Cowork sessions | `SessionIndexer`, `SessionTimeline` (details) | sessions of the Code / Cowork tab and their exact app deep-link id |
 | `~/Library/Application Support/Claude/claude-code-sessions/<acct>/<ws>/local_<uuid>.json` | Claude Desktop Code-tab metadata (`sessionId`, `cliSessionId`) | `cc-open` (only when a Desktop session is opened) | translate the mirrored CLI transcript id to the tab's exact `/epitaxy/local_<uuid>` route |
@@ -38,8 +39,9 @@ memory, and cache.
 | `~/.claude/state/permission-wait.json` | `SessionMonitor` | when the wait clocks change | atomically; survives a restart. Alongside the per-session totals it keeps the last 4000 **closed** wait segments — the only record anywhere of *when* a prompt was on screen, which is what the details-mode lifecycle strip paints |
 | `…/Application Support/EpiScope/sessions.json` | `SessionIndexer` | every 30 s if dirty, and on pause or exit | atomically; dates in ms |
 | `…/Application Support/EpiScope/parked-sessions.json` | `ParkedSessions` | when a parked session → continuation pair is first seen | atomically; kept for good, since the link is published only while both processes run and the two transcripts it explains outlive them |
-| `~/.claude/settings.json` (plus `.episcope.bak`) | `ClaudeHooks` | at launch | additively (it only adds our hooks and status line), with a backup |
-| `~/.claude/hooks/episcope-statusline.sh`, `tab-state.sh` | `ClaudeHooks` | at launch | install and migrate; no-clobber for the status line |
+| `~/.claude/settings.json` (plus `.episcope.bak`) | `ClaudeHooks` | at launch or explicit repair | replace only legacy EpiScope routes, preserve foreign hooks/status line, validate and swap atomically with a backup |
+| `~/.claude/hooks/episcope-statusline.sh`, `episcope-state.sh` | `ClaudeHooks` | at launch or explicit repair | refresh managed copies; a custom reserved-path script is backed up only by explicit `Settings → Integrations → Repair` |
+| `~/.codex/hooks.json` (plus `.episcope.bak`), `~/.codex/hooks/episcope-state.sh` | `CodexHooks` | at launch or explicit repair | append only EpiScope handlers and refresh its managed script; existing hooks and trust state stay owned by Codex/the user |
 | `…/Application Support/EpiScope/reports/<stamp>-<slug>.md` (plus `.json`) | `ReportStore` | when an analysis finishes | atomically; no retention policy — a report is deleted only from the UI |
 | `…/Application Support/EpiScope/search.sqlite` | `SearchIndex` | as transcripts grow | FTS5 in WAL mode; rows for sessions that leave the index are pruned on reconcile |
 | `…/Application Support/EpiScope/session-sources.json` | `SessionSourceStore` | when a custom source is added, changed or synced | atomically persisted source configuration and last successful sync time |
@@ -48,14 +50,23 @@ memory, and cache.
 | `~/Library/LaunchAgents/<bundleID>.plist` | `LoginItem` | first launch, and on toggle | atomically; removed when Launch-at-Login is turned off |
 | `<temp>/episcope-analysis/<uuid>/**` | `AnalysisRunner`, `TranscriptExtractor` | for the duration of an analysis | the per-user temp root (0700), **not** `/private/tmp` — packets are verbatim conversation text; removed after the run, kept after a failure for a post-mortem. A Codex run also has the CLI write `last-message.md` here, so the result is read before the dir is removed |
 
-Two of those touch files we do not own, so they are deliberately conservative.
-`~/.claude/settings.json` and the hook scripts are commonly symlinks into a
+Those integrations touch files we do not own, so they are deliberately conservative.
+`~/.claude/settings.json` and managed hook scripts are commonly symlinks into a
 dotfiles repo: `ClaudeHooks` resolves the link and writes **through** it, so the
 repo keeps owning the file and the `.episcope.bak` holds content rather than a
-second link. It also re-checks the file's (mtime, size) immediately before the
-atomic swap and abandons the update if anything changed while it was merging —
-our write replaces the whole document, so a hook Claude Code added in that
-window would otherwise vanish.
+second link. A file without EpiScope's managed marker is never changed by the
+automatic path. Explicit Repair saves its contents as `.user.bak`; if it was a
+symlink, Repair replaces only the reserved link and leaves its original target
+untouched. The settings writer also re-checks the file's (mtime, size)
+immediately before the atomic swap and abandons the update if anything changed
+while it was merging — our write replaces the whole document, so a hook Claude
+Code added in that window would otherwise vanish.
+
+Codex uses a separate additive merge into `~/.codex/hooks.json`. Existing
+matcher groups keep their order and indices because Codex records trust per
+hook definition. EpiScope never edits `[hooks.state]` in `config.toml` and never
+replaces `notify`; a new EpiScope definition may therefore need one review in
+Codex's `/hooks` screen. Until then, the rollout scanners remain the fallback.
 
 `cc-open` is an internal app resource rather than a file installed under the
 user's home. `TerminalIntegration` always runs the bundled copy so its parser

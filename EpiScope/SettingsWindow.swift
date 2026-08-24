@@ -12,12 +12,14 @@ import UserNotifications
 final class SettingsWindowController: NSWindowController {
     enum Section: String, CaseIterable {
         case alerts
+        case integrations
         case sources
         case insights
 
         var label: String {
             switch self {
             case .alerts: return "Alerts"
+            case .integrations: return "Integrations"
             case .sources: return "Sources"
             case .insights: return "Insights"
             }
@@ -26,6 +28,7 @@ final class SettingsWindowController: NSWindowController {
         var symbol: String {
             switch self {
             case .alerts: return "bell.badge"
+            case .integrations: return "point.3.connected.trianglepath.dotted"
             case .sources: return "externaldrive.connected.to.line.below"
             case .insights: return "sparkles"
             }
@@ -36,6 +39,7 @@ final class SettingsWindowController: NSWindowController {
         var tint: NSColor {
             switch self {
             case .alerts: return .systemRed
+            case .integrations: return .systemOrange
             case .sources: return .systemBlue
             case .insights: return .systemPurple
             }
@@ -45,6 +49,7 @@ final class SettingsWindowController: NSWindowController {
         func makeViewController() -> NSViewController {
             switch self {
             case .alerts: return AlertsSettingsViewController()
+            case .integrations: return IntegrationsSettingsViewController()
             case .sources: return SourcesSettingsViewController()
             case .insights: return InsightsSettingsViewController()
             }
@@ -541,6 +546,98 @@ enum SettingsUI {
             image.centerYAnchor.constraint(equalTo: box.centerYAnchor),
         ])
         return box
+    }
+}
+
+// MARK: - Integrations
+
+// The hooks are installed quietly at launch, but configuration belongs to two
+// tools and can be disabled or customised behind our back. This pane makes that
+// boundary visible and gives an explicit, recoverable repair path.
+@MainActor
+final class IntegrationsSettingsViewController: SettingsPaneViewController {
+    private let claudeStatus = NSTextField(labelWithString: "")
+    private let claudeDetail = NSTextField(wrappingLabelWithString: "")
+    private let claudeRepair = NSButton(title: "Repair", target: nil, action: nil)
+    private let codexStatus = NSTextField(labelWithString: "")
+    private let codexDetail = NSTextField(wrappingLabelWithString: "")
+    private let codexRepair = NSButton(title: "Repair", target: nil, action: nil)
+
+    override func build() {
+        configure(status: claudeStatus, detail: claudeDetail, button: claudeRepair,
+                  action: #selector(repairClaudeHooks))
+        configure(status: codexStatus, detail: codexDetail, button: codexRepair,
+                  action: #selector(repairCodexHooks))
+        add(SettingsUI.island([
+            SettingsUI.row("Claude Code", controls(claudeStatus, claudeRepair),
+                           description: claudeDetail),
+            SettingsUI.row("Codex", controls(codexStatus, codexRepair),
+                           description: codexDetail),
+        ]))
+        addCaption("EpiScope adds only its own lifecycle handlers and leaves every other "
+                   + "hook untouched. Claude custom status lines and Codex notify commands "
+                   + "are preserved. Codex may ask you to approve the new handlers once.")
+        refresh()
+    }
+
+    override func viewWillAppear() {
+        super.viewWillAppear()
+        refresh()
+    }
+
+    private func configure(status: NSTextField, detail: NSTextField,
+                           button: NSButton, action: Selector) {
+        status.textColor = .secondaryLabelColor
+        detail.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        detail.textColor = .secondaryLabelColor
+        detail.preferredMaxLayoutWidth = 320
+        detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        button.bezelStyle = .rounded
+        button.target = self
+        button.action = action
+    }
+
+    private func controls(_ status: NSTextField, _ button: NSButton) -> NSStackView {
+        let controls = NSStackView(views: [status, button])
+        controls.orientation = .horizontal
+        controls.spacing = 10
+        return controls
+    }
+
+    private func refresh(claudeError: String? = nil, codexError: String? = nil) {
+        let claude = ClaudeHooks.health()
+        claudeStatus.stringValue = claude.title
+        claudeDetail.stringValue = claudeError ?? claude.detail
+        claudeDetail.textColor = claudeError == nil ? .secondaryLabelColor : .systemRed
+        claudeRepair.isHidden = !claude.canRepair
+        claudeRepair.isEnabled = claude.canRepair
+        claudeRepair.title = "Repair"
+
+        let codex = CodexHooks.health()
+        codexStatus.stringValue = codex.title
+        codexDetail.stringValue = codexError ?? codex.detail
+        codexDetail.textColor = codexError == nil ? .secondaryLabelColor : .systemRed
+        codexRepair.isHidden = !codex.canRepair
+        codexRepair.isEnabled = codex.canRepair
+        codexRepair.title = "Repair"
+    }
+
+    @objc private func repairClaudeHooks() {
+        claudeRepair.isEnabled = false
+        claudeRepair.title = "Repairing…"
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let error = ClaudeHooks.install(force: true)
+            DispatchQueue.main.async { self?.refresh(claudeError: error) }
+        }
+    }
+
+    @objc private func repairCodexHooks() {
+        codexRepair.isEnabled = false
+        codexRepair.title = "Repairing…"
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let error = CodexHooks.install(force: true)
+            DispatchQueue.main.async { self?.refresh(codexError: error) }
+        }
     }
 }
 

@@ -34,8 +34,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // The dropdown gets a lightweight frame clock only while it is visible.
     // Icons animate at 10 fps; elapsed labels share that clock but update only
-    // once per second. Rows are retained for the whole tracking session so an
-    // update never moves the highlighted item underneath the pointer.
+    // once per second. The open menu is rebuilt only when fleet membership or
+    // section placement changes; ordinary ticks retain their rows so an update
+    // does not move the highlighted item underneath the pointer.
     private static let menuIconFPS = 10
     private static let menuIconFrameInterval: TimeInterval = 0.1
     private var isStatusMenuOpen = false
@@ -43,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var menuAnimationFrame = 0
     private var fleetMenuItems: [String: NSMenuItem] = [:]
     private var fleetMenuStates: [String: FleetState] = [:]
+    private var fleetMenuOrder: [String] = []
     private var fleetIconCache: [FleetIconCacheKey: NSImage] = [:]
 
 
@@ -129,20 +131,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // and db opened before indexer.start() so the initial publish lands.
         indexer.onEntriesUpdated = { [weak self] entries in
             self?.searchIndex.reconcile(entries: entries)
-            self?.monitor.updateClearedSessionIds(Set(entries.compactMap(\.clearedFromSessionId)))
+            self?.monitor.updateClearedSessionIds(
+                SessionIndex.effectiveClearedSessionIds(in: entries))
             // Feed the tracker each session's terminal label for Ghostty
             // binding, plus the description used as notification/menu context.
-            // Claude Desktop's sidebar name is its canonical user-facing task
-            // identity; CLI custom names remain binding-only metadata.
+            // Provider titles remain the Ghostty binding key. A local EpiScope
+            // alias is presentation-only and becomes the menu/notification
+            // description without changing the terminal's own title.
             var titles: [String: String] = [:]
             var descriptions: [String: String] = [:]
             for e in entries {
                 if let label = e.title ?? e.name, !label.isEmpty {
                     titles[e.sessionId] = label
                 }
-                let description = e.isClaudeDesktop
+                let providerDescription = (e.isClaudeDesktop || e.isCodexDesktop)
                     ? (e.name ?? e.title ?? e.promptPreview)
                     : (e.title ?? e.promptPreview)
+                let description = e.localName ?? providerDescription
                 if let description, !description.isEmpty {
                     descriptions[e.sessionId] = description
                 }
@@ -161,6 +166,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         TerminalTracker.shared.onLiveProcessesChange = { [weak monitor] processes in
             DispatchQueue.main.async {
                 monitor?.updateTrackedProcesses(processes)
+                LimitChart.updateCodexOpenRolloutPaths(Set(processes.values.compactMap {
+                    $0.provider == .codex ? $0.rolloutPath : nil
+                }))
             }
         }
         monitor.start()
@@ -195,15 +203,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         })
         render()
 
-        // Quietly install / migrate the Claude Code integration on every
-        // launch: append any missing hooks and refresh our managed scripts
-        // (so fixes ship without the user reinstalling). Gentle and
-        // idempotent — never touches a foreign status line or removes
-        // anything, and writes settings.json only when something's actually
-        // missing (see ClaudeHooks.install). Off the main thread; result
-        // (an error string at most) is intentionally ignored.
+        // Quietly install / migrate the Claude Code and Codex integrations on
+        // every launch: replace only our legacy routes and refresh our managed
+        // scripts. Foreign hooks, status lines and Codex's `notify` command are
+        // preserved. The launch path stays non-blocking; Settings ->
+        // Integrations exposes health and explicit Repair actions if either
+        // attempt could not finish. Codex itself owns the one-time hook trust
+        // review; EpiScope never edits those trust records.
         DispatchQueue.global(qos: .utility).async {
             _ = ClaudeHooks.install()
+            _ = CodexHooks.install()
         }
 
         // Keep the limit-gauge cache warm in the background so opening the
@@ -238,6 +247,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             playChime()
         }
         lastWaitingCount = count
+
+        if isStatusMenuOpen {
+            reconcileOpenStatusMenu()
+        }
 
         guard !chartDemo.isRunning else { return }   // TEMPORARY
         chart.update(bars: currentBars())
@@ -313,8 +326,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // tracker's `thinking`.
     //
     // Permission requests remain urgent until Claude reports that the session
-    // has actually left `waiting`. Finished and failed turns use the amber
-    // reaction alarm and are acknowledged by opening them through EpiScope.
+    // has actually left `waiting`. Failed turns follow the same rule for their
+    // amber alarm: focusing them records attendance for notifications, but the
+    // menu-bar blink remains until the tracker publishes another state.
+    nonisolated static func isBlinkingError(_ state: String?) -> Bool {
+        state == "error" || state == "error_attended"
+    }
+
     private func currentFleet() -> [FleetSession] {
         let waitingIds = Set(monitor.waiting.map(\.sessionId))
         var fleet: [FleetSession] = []
@@ -323,7 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let state: FleetState?
             if waitingIds.contains(sid) {
                 state = .request
-            } else if monitor.kittyStates[sid] == "error" {
+            } else if Self.isBlinkingError(monitor.kittyStates[sid]) {
                 state = .error
             } else if monitor.kittyStates[sid] == "done" {
                 state = .finished
@@ -410,6 +428,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if menuAnimationFrame % Self.menuIconFPS == 0 {
             refreshOpenMenuTimes()
         }
+    }
+
+    private func reconcileOpenStatusMenu() {
+        let fleet = currentFleet()
+        let order = fleet.map { $0.session.sessionId }
+        let states = Dictionary(uniqueKeysWithValues: fleet.map {
+            ($0.session.sessionId, $0.state)
+        })
+
+        // A new/removed row or a state transition can add/remove a section or
+        // move a row between Needs attention and Active. Rebuild immediately
+        // while AppKit is tracking the menu so the dropdown remains live.
+        if order != fleetMenuOrder || states != fleetMenuStates {
+            rebuildMenu(statusMenu)
+            statusMenu.update()
+            return
+        }
+
+        // SessionInfo is a value snapshot. Refresh represented objects even
+        // when the structure is unchanged so directory/status timestamps do
+        // not stay frozen at the moment the menu was opened.
+        for entry in fleet {
+            fleetMenuItems[entry.session.sessionId]?.representedObject = entry.session
+        }
+        refreshOpenMenuTimes()
     }
 
     private func refreshOpenMenuTimes() {
@@ -786,12 +829,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         fleetMenuItems.removeAll(keepingCapacity: true)
         fleetMenuStates.removeAll(keepingCapacity: true)
+        fleetMenuOrder.removeAll(keepingCapacity: true)
 
         if limitGaugesEnabled { addLimitGauges(to: menu) }
 
         // Use the exact same fleet verdict as the fixed menu-bar slots. The
         // chart cuts at five; the dropdown deliberately lists the whole fleet.
         let fleet = currentFleet()
+        fleetMenuOrder = fleet.map { $0.session.sessionId }
         let attention = fleet.filter { $0.state != .active }
         let active = fleet.filter { $0.state == .active }
 
@@ -838,8 +883,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // AppKit normally asks for content before menuWillOpen, but starting
         // here too makes the clock independent of delegate callback order.
-        if menu === statusMenu, isStatusMenuOpen, menuAnimationTimer == nil {
-            startMenuAnimation()
+        if menu === statusMenu, isStatusMenuOpen {
+            if fleetMenuItems.isEmpty {
+                stopMenuAnimation()
+            } else if menuAnimationTimer == nil {
+                startMenuAnimation()
+            }
         }
     }
 
@@ -1025,18 +1074,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Land the user on a session picked from a notification banner or the
     // status-bar menu. When EpiScope knows the hosting terminal, cc-open
     // focuses the exact window/tab. Otherwise the session is detached (no
-    // window to focus) — acknowledge it (silences the menu-bar blink) and
-    // reveal it in the table, where the user decides what to do and the
-    // pending permission just sits. A detached session must NOT go through
+    // window to focus) — record the visit and reveal it in the table, where
+    // the user decides what to do and the pending attention state remains.
+    // A detached session must NOT go through
     // cc-open, whose no-window fallback spawns a stray kitty at the cwd.
     private func goToSession(_ sid: String) {
-        if monitor.terminalKinds[sid] != nil {
-            TerminalIntegration.openSession(sessionId: sid)
+        let entry = indexer.userFacingEntries.first { $0.sessionId == sid }
+        let codexDesktop = entry?.isCodexDesktop == true
+        let remcode = entry?.isRemcodeSession == true
+        if Self.shouldOpenSessionHome(
+            hasTrackedHost: monitor.terminalKinds[sid] != nil,
+            isCodexDesktop: codexDesktop,
+            isRemcode: remcode
+        ) {
+            TerminalIntegration.openSession(
+                sessionId: sid,
+                isCodexDesktop: codexDesktop,
+                isRemcode: remcode)
             NSApp.hide(nil)
         } else {
             TerminalTracker.shared.acknowledge(sessionId: sid)
             mainWindow.revealSession(sessionId: sid)
         }
+    }
+
+    // Codex Desktop owns many task rollouts behind one helper process. The
+    // per-session host lookup can therefore be absent even though the task has
+    // a durable exact-thread deep link. Provider provenance is sufficient to
+    // open it; ordinary CLI sessions still require a tracked terminal/IDE so
+    // we never spawn an unrelated fallback window for a detached transcript.
+    nonisolated static func shouldOpenSessionHome(
+        hasTrackedHost: Bool, isCodexDesktop: Bool, isRemcode: Bool
+    ) -> Bool {
+        hasTrackedHost || isCodexDesktop || isRemcode
     }
 
     @objc private func toggleLoginItem() {

@@ -14,7 +14,7 @@ because one of them went stale.
 | # | Source | Who reads it | Cadence | What it is worth |
 |---|---|---|---|---|
 | S1 | `~/.claude/sessions/<pid>.json` → `status` / `waitingFor` / `statusUpdatedAt` | `SessionStore` → `SessionMonitor`, `TerminalTracker` | 1 s, mtime-gated | **Authoritative** — Claude Code's own `busy` / `waiting` / `idle`. Absent for `-p` / SDK-CLI and Claude Desktop sessions |
-| S2 | `~/.claude/state/sig-<sid>` | `TerminalTracker.computeState` | on change | A hook fired. Instant, but only ever cleared by the *next* hook |
+| S2 | `~/.claude/state/sig-<sid>` | `TerminalTracker.computeState` / `computeCodexState` | on change | A Claude Code or Codex lifecycle hook fired. Instant; the next lifecycle hook or an authoritative busy state repairs it |
 | S3 | `~/.claude/state/attended-<sid>` | `TerminalTracker.computeState` | on change | We already showed this finished turn to the operator |
 | S4 | The transcript tail | `TerminalTracker` (turn outcome), `SessionMonitor` (SDK-CLI) | mtime-gated | The only witness for API failures and for SDK sessions |
 | S5 | The process tree (`ps`) | `TerminalTracker.youngestChildAges` | 1 s, and only when an S1-less session is alive | Whether a tool is executing right now |
@@ -39,16 +39,17 @@ truth:
    prompt was answered; the authoritative status already moved on.
 2. `status.isEmpty` and `sig == needs_permission` and a tool is running (S5) →
    read the signal as `thinking`, but leave the file alone. Same staleness with
-   no S1 to catch it: Claude Code has no "permission granted" event, so
-   `needs_permission` stands until `PostToolUse` — which fires when the tool
-   *finishes*. A `sleep 570` read as a permission request for nine minutes.
+   no S1 to catch it: Claude Code has no "permission granted" event, so the next
+   lifecycle repair is `PostToolBatch`, after the approved batch *finishes*.
+   A `sleep 570` would otherwise read as a permission request for nine minutes.
 3. `status == idle` and `sig == thinking`, and the status is at least as new as
    the signal → **delete the signal**. A failed stream can end a turn without
    firing `Stop`, leaving `thinking` forever.
 
 **Then the verdict:**
 
-4. Turn errored (S4) and status is neither `waiting` nor `busy` → `error`, or
+4. `StopFailure` wrote `sig == error`, or the transcript fallback (S4) says the
+   turn errored while status is neither `waiting` nor `busy` → `error`, or
    `error_attended` if S3 exists.
 5. **No terminal located** → `needs_permission` / `thinking` / `done` / `idle`,
    in that order. `done` is only ever taken from the hook here, never derived
@@ -62,11 +63,15 @@ truth:
    `idle`. A permission request and an error are *not* acknowledged by looking
    at them.
 
-Two other providers bypass most of this:
+Other providers use narrower variants of this verdict:
 
-- **Codex** has no hooks and no status file. An unresolved `function_call` in
-  the rollout tail is `needs_permission`; a terminal `error` event is `error`;
-  everything else is `idle`. A `stream_error` is retry noise, not an outcome.
+- **Codex** writes the same `thinking` / `needs_permission` / `done` / `idle`
+  signals through its own official lifecycle-hook framework. Its rollout tail
+  remains an independent fallback: an unresolved `function_call` is
+  `needs_permission`, `task_started`/`task_complete` supplies busy state, and a
+  terminal `error` event is `error`. A `stream_error` is retry noise, not an
+  outcome. Codex has no `StopFailure` hook, so terminal error remains a rollout
+  verdict.
 - **Claude Desktop** runs `computeState` with `located: true, focused: false` —
   we cannot see its window focus, so rule 7 never fires and `Finished` is
   cleared by opening the session through EpiScope instead.
@@ -123,17 +128,22 @@ set. The expensive half — one `ps` per tick, only while such a session is aliv
 
 ## 6. Known blind spots
 
-- **There is no "permission granted" hook.** CLI 2.1.223 has 14 events and none
-  of them is that; `PreToolUse` fires *before* the prompt, not after it. Both
-  repairs above are workarounds for its absence — if it ever ships, they are the
-  first thing to delete.
-- **`tab-state.sh` may not be ours.** The installer only overwrites a script
-  whose `episcope-hook` marker is intact, so a user copy keeps running. It then
-  misses whatever the bundled version has gained — currently the session-id
-  sanitisation, and the id becomes a filename.
+- **There is no "permission granted" hook.** `PreToolUse` fires *before* the
+  prompt, not after it. The status/process repairs above bridge that gap; if a
+  dedicated event ships, they are the first thing to simplify.
+- **The reserved script path may contain a user file.** The current bridge uses
+  `~/.claude/hooks/episcope-state.sh`; the old generic `tab-state.sh` is no
+  longer touched or invoked. Automatic migration will not overwrite a custom
+  file at the reserved path. `Settings → Integrations → Repair` first saves it
+  as `.user.bak`, then restores the managed bridge.
 - **A stale signal for a dead pid** is cleaned by `cleanupSignals` on the tick
   that stops seeing the session, not before.
-- **Installation is silent.** `ClaudeHooks.install()` returns a user-facing
-  error string and `AppDelegate` discards it; with a broken `settings.json` the
-  whole hook path is simply absent and nothing says so. `isInstalled()` exists
-  for an indicator that was never built.
+- **Automatic installation is quiet.** A launch-time failure does not interrupt
+  startup, but `Settings → Integrations` distinguishes an invalid config,
+  globally disabled hooks, a custom script, and an outdated installation. Only
+  managed EpiScope commands are migrated; other handlers and a custom status
+  line are preserved.
+- **Codex hooks require trust.** EpiScope appends its handlers to
+  `~/.codex/hooks.json` without touching other hooks or the legacy `notify`
+  command. Codex may skip the new definitions until the user reviews them once
+  in `/hooks`. Rollout fallbacks keep statuses useful before that approval.

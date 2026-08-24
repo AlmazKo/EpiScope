@@ -345,14 +345,17 @@ final class SearchIndex {
 
     private func runQuery(_ match: String) -> [MessageHit] {
         guard let db = readDB else { return [] }
-        // One row per matching message, best-ranked first. FTS5 already returns
-        // a message once however many times the term occurs in it; the seen-set
-        // is belt-and-braces against any duplicate rows.
+        // One row per matching message, newest first. Text rank only breaks
+        // ties, so a broad query cannot bury recent work below an older message
+        // whose term frequency happens to produce a better BM25 score. seq
+        // keeps messages from the same timestamp/session in newest-first order.
+        // The UI adds a session-activity fallback for legacy rows without ts.
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, """
             SELECT session_id, provider, role, ts, seq,
                    snippet(msg, 0, char(2), char(3), '…', 14), text
-            FROM msg WHERE msg MATCH ?1 ORDER BY rank LIMIT ?2;
+            FROM msg WHERE msg MATCH ?1
+            ORDER BY ts DESC, rank, seq DESC LIMIT ?2;
             """, -1, &stmt, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_text(stmt, 1, match, -1, Self.transient)

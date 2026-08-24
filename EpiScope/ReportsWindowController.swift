@@ -19,6 +19,10 @@ nonisolated struct AnalysisJobConfig {
     // Interval the report attributes work to — catalog metrics are windowed to
     // [now-window, now]. nil ⇒ lifetime totals (all-time).
     var window: TimeInterval?
+    // Explicit interval for an ad-hoc run (the table's brushed range). Takes
+    // precedence over `window`; catalog metrics and packet conversations are
+    // clipped to it, and the report records it.
+    var dateRange: ClosedRange<Date>?
 }
 
 // The Reports window: past analysis reports on the left (newest first,
@@ -228,6 +232,60 @@ final class ReportsWindowController: NSWindowController {
             model: Self.defaultModel, scopeCwd: entry.cwd))
     }
 
+    // MARK: - Ad-hoc runs (the table's Analyze Sessions dropdown)
+
+    // "What was done" over sessions picked in the table — the manual
+    // counterpart of the scheduled insights: same pipeline, same store,
+    // same list. startAnalysis declines with a beep when a run is in flight.
+    func runWhatWasDone(entries: [SessionIndexEntry], range: ClosedRange<Date>?) {
+        guard !entries.isEmpty else { return }
+        var config = AnalysisJobConfig(
+            type: .digest, entries: entries, question: nil,
+            model: Self.defaultModel, scopeCwd: Self.commonCwd(of: entries))
+        config.promptName = "digest"
+        config.dateRange = range
+        config.titleOverride = "What was done — \(Self.scopeLabel(entries: entries, range: range))"
+        startAnalysis(config)
+    }
+
+    // A free-form question about the picked sessions — the .question pipeline
+    // (FTS pre-search + packets + catalog) already knows how to answer it.
+    func runQuestion(_ question: String, entries: [SessionIndexEntry],
+                     range: ClosedRange<Date>?) {
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !entries.isEmpty else { return }
+        var config = AnalysisJobConfig(
+            type: .question, entries: entries, question: trimmed,
+            model: Self.defaultModel, scopeCwd: Self.commonCwd(of: entries))
+        config.dateRange = range
+        startAnalysis(config)
+    }
+
+    // One project when every session shares it — gives the report its slug
+    // and scope label; mixed scopes stay nil ("All sessions").
+    private static func commonCwd(of entries: [SessionIndexEntry]) -> String? {
+        let cwds = Set(entries.map(\.cwd))
+        return cwds.count == 1 ? cwds.first : nil
+    }
+
+    private static func scopeLabel(entries: [SessionIndexEntry],
+                                   range: ClosedRange<Date>?) -> String {
+        var label = entries.count == 1
+            ? (entries.first?.folderName ?? "1 session")
+            : "\(entries.count) sessions"
+        if let range {
+            label += " · " + rangeFormatter.string(from: range.lowerBound,
+                                                   to: range.upperBound)
+        }
+        return label
+    }
+
+    private static let rangeFormatter: DateIntervalFormatter = {
+        let f = DateIntervalFormatter()
+        f.dateTemplate = "MMMd HH:mm"
+        return f
+    }()
+
     @discardableResult
     private func startAnalysis(_ config: AnalysisJobConfig) -> Bool {
         guard !runner.isRunning, runningTitle == nil else { NSSound.beep(); return false }
@@ -245,9 +303,9 @@ final class ReportsWindowController: NSWindowController {
         switch config.type {
         case .question:
             prepareQuestion(config, workDir: workDir, packetsDir: packetsDir)
-        case .insights:
+        case .insights, .digest:
             prepareInsights(config, workDir: workDir, packetsDir: packetsDir)
-        default:
+        case .retro:
             prepareRetro(config, workDir: workDir, packetsDir: packetsDir)
         }
         return true
@@ -296,13 +354,16 @@ final class ReportsWindowController: NSWindowController {
         let allEntries = config.entries
         WorkScheduler.shared.run(.init(id: "analysis-prep", group: WorkScheduler.Group.analysis,
                                       priority: .background, coalesce: false)) { [weak self] in
-            let since = config.window.map { Date().addingTimeInterval(-$0) }
-            TranscriptExtractor.buildCatalog(entries: allEntries, to: catalog, since: since)
+            let since = config.dateRange?.lowerBound
+                ?? config.window.map { Date().addingTimeInterval(-$0) }
+            TranscriptExtractor.buildCatalog(entries: allEntries, to: catalog, since: since,
+                                             until: config.dateRange?.upperBound)
             for e in topByCost {
                 TranscriptExtractor.buildPacket(
                     for: e,
                     to: packetsDir.appendingPathComponent("session-\(e.sessionId).md"),
-                    maxBytes: 60_000)
+                    maxBytes: 60_000,
+                    range: config.dateRange)
             }
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -310,6 +371,7 @@ final class ReportsWindowController: NSWindowController {
                     "CATALOG_PATH": catalog.path,
                     "PACKET_DIR": packetsDir.path,
                     "PACKET_COUNT": String(topByCost.count),
+                    "WINDOW": Self.windowDescription(config),
                 ]
                 let promptName = config.promptName ?? "insights"
                 guard let prompt = PromptLibrary.render(promptName, vars: vars) else {
@@ -365,12 +427,15 @@ final class ReportsWindowController: NSWindowController {
         let allEntries = config.entries
         WorkScheduler.shared.run(.init(id: "analysis-prep", group: WorkScheduler.Group.analysis,
                                       priority: .background, coalesce: false)) { [weak self] in
-            TranscriptExtractor.buildCatalog(entries: allEntries, to: catalog)
+            TranscriptExtractor.buildCatalog(entries: allEntries, to: catalog,
+                                             since: config.dateRange?.lowerBound,
+                                             until: config.dateRange?.upperBound)
             for e in packetEntries {
                 TranscriptExtractor.buildPacket(
                     for: e,
                     to: packetsDir.appendingPathComponent("session-\(e.sessionId).md"),
-                    maxBytes: 80_000)
+                    maxBytes: 80_000,
+                    range: config.dateRange)
             }
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -378,6 +443,7 @@ final class ReportsWindowController: NSWindowController {
                     "QUESTION": config.question ?? "",
                     "CATALOG_PATH": catalog.path,
                     "PACKET_DIR": packetsDir.path,
+                    "WINDOW": Self.windowDescription(config),
                     "FTS_HITS": ftsLines.isEmpty
                         ? "(no full-text matches — rely on the catalog)"
                         : ftsLines.joined(separator: "\n"),
@@ -394,6 +460,21 @@ final class ReportsWindowController: NSWindowController {
                             workDir: workDir, maxTurns: 15)
             }
         }
+    }
+
+    // The {{WINDOW}} placeholder: what slice of the sessions the model may
+    // draw on. Templates quote it verbatim, so it reads as an instruction.
+    private static func windowDescription(_ config: AnalysisJobConfig) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        if let r = config.dateRange {
+            return "only work between \(f.string(from: r.lowerBound)) and "
+                + "\(f.string(from: r.upperBound)) (local time); ignore anything outside it"
+        }
+        if let w = config.window {
+            return "work since \(f.string(from: Date().addingTimeInterval(-w)))"
+        }
+        return "the sessions' whole lifetime"
     }
 
     private func launch(_ config: AnalysisJobConfig, prompt: String,
@@ -460,6 +541,8 @@ final class ReportsWindowController: NSWindowController {
             question: config.question,
             scopeSessionIds: config.entries.map(\.sessionId),
             scopeCwd: config.scopeCwd,
+            scopeStart: config.dateRange?.lowerBound,
+            scopeEnd: config.dateRange?.upperBound,
             model: config.model,
             costUSD: nil, agentSessionId: nil, durationSec: nil, numTurns: nil,
             status: status, errorSummary: nil, fileBase: nil)
@@ -591,6 +674,9 @@ final class ReportsWindowController: NSWindowController {
         if let cost = report.costUSD { metaLine += String(format: "  ·  $%.2f", cost) }
         if let dur = report.durationSec { metaLine += String(format: "  ·  %.0fs", dur) }
         metaLine += "  ·  \(report.scopeSessionIds.count) session(s)"
+        if let start = report.scopeStart, let end = report.scopeEnd {
+            metaLine += "  ·  " + Self.rangeFormatter.string(from: start, to: end)
+        }
         out.append(NSAttributedString(string: metaLine + "\n", attributes: [
             .font: NSFont.systemFont(ofSize: 12),
             .foregroundColor: NSColor.secondaryLabelColor,
