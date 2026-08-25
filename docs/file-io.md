@@ -48,6 +48,7 @@ memory, and cache.
 | `…/Application Support/EpiScope/session-sources/<id>/snapshot/**` | disposable `source-sync` child process | when an enabled custom source is available | private, atomic per-file copies of recognised transcripts; previous files are retained on every failure |
 | `…/Application Support/EpiScope/prompts/<name>.md` | `PromptLibrary` (from `Settings → Insights`) | while a prompt is being edited, on a short delay after typing stops | atomically; `Restore Default` moves the file to the Trash so the bundled prompt takes over again |
 | `~/Library/LaunchAgents/<bundleID>.plist` | `LoginItem` | first launch, and on toggle | atomically; removed when Launch-at-Login is turned off |
+| `~/.claude/projects/<dir>/<id>.jsonl`, `~/.codex/session_index.jsonl`, `<Claude Desktop>/<id>.json` | `NativeSessionNameWriter` | only when the user renames a session | provider-owned data, so the write is additive and minimal: one appended record via `O_APPEND` + `O_NOFOLLOW` in a single `write` (an agent may be appending to the same transcript), and for Claude Desktop's JSON object an atomic re-serialisation that changes only `title`. A path outside the provider's own root is refused |
 | `<temp>/episcope-analysis/<uuid>/**` | `AnalysisRunner`, `TranscriptExtractor` | for the duration of an analysis | the per-user temp root (0700), **not** `/private/tmp` — packets are verbatim conversation text; removed after the run, kept after a failure for a post-mortem. A Codex run also has the CLI write `last-message.md` here, so the result is read before the dir is removed |
 
 Those integrations touch files we do not own, so they are deliberately conservative.
@@ -236,7 +237,12 @@ rollout-tail scan solely for notifications.
 
 - No network calls to `api.anthropic.com` and no Keychain access.
 - We never overwrite another tool's data: `settings.json` is edited additively
-  (with a backup) and the status line is no-clobber.
+  (with a backup) and the status line is no-clobber. Renaming a session is the
+  only write into provider-owned session data, it happens only when the user
+  asks for it, and it is additive too — one `custom-title` record appended to
+  the Claude transcript, one `thread_name` record appended to Codex's
+  `session_index.jsonl`. Claude Desktop keeps its title in a JSON object rather
+  than a log, so that one file is re-serialised with only `title` changed.
 - Real limits come only from local files (`cc-rate-limits.json` or the Codex
   rollout). When they are missing we fall back to an honest token estimate,
   labelled "estimate".

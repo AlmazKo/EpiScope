@@ -343,6 +343,228 @@ final class SessionIndexParsingTests: XCTestCase {
             entry, mtime: mtime, size: entry.fileSize))
     }
 
+    func testWarmClaudeCacheKeepsAuthoritativeCwd() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let record = #"{"type":"user","cwd":"/Users/me/projects/orders-gateway-server"}"# + "\n"
+        try Data(record.utf8).write(to: url)
+        let mtime = Date(timeIntervalSince1970: 1_786_955_457)
+        let size = Int64(record.utf8.count)
+        let cached = SessionIndexEntry(
+            sessionId: "6582486e-97b7-4b7a-aea2-f97d4b374c7b",
+            cwd: "/Users/me/projects/orders-gateway-server", provider: .claude,
+            title: "Keep me", name: nil, model: "claude-opus-4-1",
+            transcriptPath: url.path, inputTokens: 123,
+            userMessageCount: 1, lastGitBranch: nil,
+            fileModified: mtime, fileSize: size, lastParsedSize: size)
+
+        let result = SessionIndexer.buildClaudeEntries(candidates: [
+            .init(sessionId: cached.sessionId,
+                  cwd: "/Users/me/projects/orders/gateway/server", url: url,
+                  fileModified: mtime, createdAt: nil, fileSize: size),
+        ], cache: [cached])
+
+        XCTAssertEqual(result.entries.first?.cwd, "/Users/me/projects/orders-gateway-server")
+        XCTAssertTrue(result.stubIds.isEmpty)
+    }
+
+    func testDuplicateClaudeSessionUsesNewestRecordInsteadOfFileMtime() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessionId = "6582486e-97b7-4b7a-aea2-f97d4b374c7b"
+        let abandoned = directory.appendingPathComponent("abandoned.jsonl")
+        let active = directory.appendingPathComponent("active.jsonl")
+        let abandonedRecord = #"{"timestamp":"2026-08-20T10:00:00.000Z","type":"user"}"#
+            + "\n"
+            + #"{"timestamp":"2026-08-22T10:00:00.000Z","type":"assistant""#
+        let activeRecord = #"{"timestamp":"2026-08-21T10:00:00.000Z","type":"user"}"# + "\n"
+        try Data(abandonedRecord.utf8).write(to: abandoned)
+        try Data(activeRecord.utf8).write(to: active)
+
+        let result = SessionIndexer.buildClaudeEntries(candidates: [
+            .init(sessionId: sessionId, cwd: "/projects/abandoned", url: abandoned,
+                  fileModified: Date(timeIntervalSince1970: 2_000), createdAt: nil,
+                  fileSize: Int64(abandonedRecord.utf8.count)),
+            .init(sessionId: sessionId, cwd: "/projects/active", url: active,
+                  fileModified: Date(timeIntervalSince1970: 1_000), createdAt: nil,
+                  fileSize: Int64(activeRecord.utf8.count)),
+        ], cache: [])
+
+        XCTAssertEqual(result.entries.count, 1)
+        let entry = try XCTUnwrap(result.entries.first)
+        XCTAssertEqual(entry.transcriptPath, active.path)
+        XCTAssertEqual(entry.cwd, "/projects/active")
+        XCTAssertEqual(result.stubIds, [sessionId])
+    }
+
+    func testDuplicateClaudeSessionDoesNotReuseAnotherFilesCursor() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessionId = "6582486e-97b7-4b7a-aea2-f97d4b374c7b"
+        let abandoned = directory.appendingPathComponent("abandoned.jsonl")
+        let active = directory.appendingPathComponent("active.jsonl")
+        let abandonedRecord = #"{"timestamp":"2026-08-20T10:00:00.000Z","type":"user"}"# + "\n"
+        let activeRecords = [
+            #"{"timestamp":"2026-08-20T10:00:00.000Z","type":"user"}"#,
+            #"{"timestamp":"2026-08-21T10:00:00.000Z","type":"assistant"}"#,
+        ].joined(separator: "\n") + "\n"
+        try Data(abandonedRecord.utf8).write(to: abandoned)
+        try Data(activeRecords.utf8).write(to: active)
+        var cached = SessionIndexEntry(
+            sessionId: sessionId, cwd: "/projects/abandoned", provider: .claude,
+            title: "Cached title", name: nil, model: "claude-opus-4-1",
+            transcriptPath: abandoned.path, inputTokens: 123,
+            userMessageCount: 1, lastGitBranch: nil,
+            fileModified: Date(timeIntervalSince1970: 2_000),
+            fileSize: Int64(abandonedRecord.utf8.count),
+            lastParsedSize: Int64(abandonedRecord.utf8.count))
+        cached.lastRecordAt = ISO8601DateFormatter().date(from: "2026-08-20T10:00:00Z")
+
+        let result = SessionIndexer.buildClaudeEntries(candidates: [
+            .init(sessionId: sessionId, cwd: "/projects/abandoned", url: abandoned,
+                  fileModified: Date(timeIntervalSince1970: 2_000), createdAt: nil,
+                  fileSize: Int64(abandonedRecord.utf8.count)),
+            .init(sessionId: sessionId, cwd: "/projects/active", url: active,
+                  fileModified: Date(timeIntervalSince1970: 1_000), createdAt: nil,
+                  fileSize: Int64(activeRecords.utf8.count)),
+        ], cache: [cached])
+
+        XCTAssertEqual(result.entries.count, 1)
+        let entry = try XCTUnwrap(result.entries.first)
+        XCTAssertEqual(entry.transcriptPath, active.path)
+        XCTAssertEqual(entry.lastParsedSize, 0)
+        XCTAssertEqual(entry.inputTokens, 0)
+        XCTAssertNil(entry.title)
+        XCTAssertEqual(result.stubIds, [sessionId])
+    }
+
+    func testCurrentCacheCollapsesDuplicateSessionIdsBeforePublishing() throws {
+        let old = SessionIndexEntry(
+            sessionId: "duplicate", cwd: "/projects/old", provider: .claude,
+            title: "Old", name: nil, model: nil, userMessageCount: 1,
+            lastGitBranch: nil, fileModified: Date(timeIntervalSince1970: 100), fileSize: 10)
+        let newest = SessionIndexEntry(
+            sessionId: "duplicate", cwd: "/projects/new", provider: .claude,
+            title: "Newest", name: nil, model: nil, userMessageCount: 1,
+            lastGitBranch: nil, fileModified: Date(timeIntervalSince1970: 200), fileSize: 10)
+
+        let loaded = SessionIndexer.prepareLoadedIndex(
+            SessionIndex(entries: [old, newest]))
+
+        XCTAssertEqual(loaded.migration, .none)
+        XCTAssertEqual(loaded.entries.count, 1)
+        XCTAssertEqual(loaded.entries.first?.cwd, "/projects/new")
+    }
+
+    func testNativeClaudeRenameAppendsCustomTitleWithoutRewritingTranscript() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessionId = "6582486e-97b7-4b7a-aea2-f97d4b374c7b"
+        let transcript = root.appendingPathComponent("\(sessionId).jsonl")
+        let original = #"{"type":"user","message":{"content":"keep me"}}"# + "\n"
+        try Data(original.utf8).write(to: transcript)
+
+        try NativeSessionNameWriter.appendClaudeTitle(
+            "Native title", sessionId: sessionId, transcript: transcript, root: root)
+
+        let contents = try String(contentsOf: transcript, encoding: .utf8)
+        XCTAssertTrue(contents.hasPrefix(original))
+        let line = try XCTUnwrap(contents.split(separator: "\n").last)
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: String])
+        XCTAssertEqual(object["type"], "custom-title")
+        XCTAssertEqual(object["customTitle"], "Native title")
+        XCTAssertEqual(object["sessionId"], sessionId)
+    }
+
+    func testNativeCodexRenameIsLatestDesktopCatalogName() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessionId = "019fd0e9-e1d4-7ed1-84dd-cf6a10e133ca"
+        let catalog = root.appendingPathComponent("session_index.jsonl")
+        try Data((#"{"id":"\#(sessionId)","thread_name":"Old"}"# + "\n").utf8)
+            .write(to: catalog)
+
+        try NativeSessionNameWriter.appendCodexTitle(
+            "Native title", sessionId: sessionId, catalog: catalog, root: root)
+
+        XCTAssertEqual(
+            SessionIndexer.codexDesktopCatalog(at: root).names[sessionId], "Native title")
+    }
+
+    func testCodexDesktopTaskInvalidationUsesFramedIPCMessage() throws {
+        let frame = try XCTUnwrap(CodexDesktopNotifier.taskListInvalidationFrame())
+        XCTAssertGreaterThan(frame.count, 4)
+        var declaredLength: UInt32 = 0
+        withUnsafeMutableBytes(of: &declaredLength) { destination in
+            destination.copyBytes(from: frame.prefix(4))
+        }
+        XCTAssertEqual(Int(UInt32(littleEndian: declaredLength)), frame.count - 4)
+
+        let message = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: frame.dropFirst(4)) as? [String: Any])
+        XCTAssertEqual(message["type"] as? String, "broadcast")
+        XCTAssertEqual(message["method"] as? String, "query-cache-invalidate")
+        XCTAssertEqual(message["version"] as? Int, 0)
+        let params = try XCTUnwrap(message["params"] as? [String: Any])
+        XCTAssertEqual(params["queryKey"] as? [String], ["tasks"])
+    }
+
+    func testNativeClaudeDesktopRenamePreservesMetadata() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        let workspace = root.appendingPathComponent("account/workspace")
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessionId = "local_f3182198-e95e-4490-b93e-76e435416d17"
+        let metadata = workspace.appendingPathComponent("\(sessionId).json")
+        let original: [String: Any] = [
+            "sessionId": sessionId,
+            "title": "Old",
+            "lastActivityAt": 1_781_596_499_622 as Int64,
+            "folders": ["/projects/keep"],
+        ]
+        try JSONSerialization.data(withJSONObject: original).write(to: metadata)
+
+        try NativeSessionNameWriter.updateClaudeDesktopTitle(
+            "Native title", sessionId: sessionId, metadata: metadata, root: root)
+
+        let updated = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: metadata)) as? [String: Any])
+        XCTAssertEqual(updated["title"] as? String, "Native title")
+        XCTAssertEqual(updated["lastActivityAt"] as? NSNumber, NSNumber(value: 1_781_596_499_622 as Int64))
+        XCTAssertEqual(updated["folders"] as? [String], ["/projects/keep"])
+    }
+
+    func testNativeRenameRefusesTranscriptOutsideProviderRoot() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        let outsideDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        let sessionId = "6582486e-97b7-4b7a-aea2-f97d4b374c7b"
+        let outside = outsideDirectory.appendingPathComponent("\(sessionId).jsonl")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: outsideDirectory, withIntermediateDirectories: true)
+        try Data().write(to: outside)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outsideDirectory)
+        }
+
+        XCTAssertThrowsError(try NativeSessionNameWriter.appendClaudeTitle(
+            "Name", sessionId: sessionId, transcript: outside, root: root))
+    }
+
     func testClearRequiresTheExactAttachmentShape() throws {
         let real = Data(#"{"type":"attachment","attachment":{"type":"hook_success","hookEvent":"SessionStart","hookName":"SessionStart:clear"}}"#.utf8)
         let nested = Data(#"{"type":"user","toolUseResult":{"hookName":"SessionStart:clear"}}"#.utf8)
@@ -447,6 +669,26 @@ final class SessionIndexParsingTests: XCTestCase {
         XCTAssertTrue(result.forkUsage.isEmpty)
     }
 
+    func testClaudeDeepScanReadsCwdFromUserRecord() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let records = [
+            #"{"type":"user","uuid":"u1","cwd":"/Users/me/projects/quotes-bridge","message":{"content":"hello"}}"#,
+            #"{"type":"assistant","uuid":"a1","requestId":"r1","message":{"model":"claude-opus-4-1","usage":{"input_tokens":10,"output_tokens":4}}}"#,
+        ].joined(separator: "\n") + "\n"
+        try Data(records.utf8).write(to: url)
+        let entry = SessionIndexEntry(
+            sessionId: "scan", cwd: "/Users/me/projects/quotes/bridge", provider: .claude,
+            title: nil, name: nil, model: nil, userMessageCount: 0,
+            lastGitBranch: nil, fileModified: .distantPast,
+            fileSize: Int64(records.utf8.count))
+
+        let scanned = try XCTUnwrap(SessionIndexer.deepScan(entry: entry, fileURL: url))
+
+        XCTAssertEqual(scanned.cwd, "/Users/me/projects/quotes-bridge")
+    }
+
     func testOldInheritedUsageDecodesWithoutNewCounters() throws {
         let old = Data(#"{"familyKey":"a,b","from":"a","input":1,"cacheCreation":2,"cacheRead":3,"output":4,"turns":1}"#.utf8)
         let usage = try JSONDecoder().decode(InheritedUsage.self, from: old)
@@ -481,7 +723,7 @@ final class SessionIndexParsingTests: XCTestCase {
         XCTAssertTrue(loaded.entries[1].isMetadataOnlyCodex)
     }
 
-    func testV23IndexUsesTargetedCodexMetadataMigration() {
+    func testV23IndexUsesTargetedProviderMetadataMigration() {
         let claude = SessionIndexEntry(
             sessionId: "claude", cwd: "/tmp/project", provider: .claude,
             title: "Keep me", name: nil, model: "claude-opus-4-1",
@@ -498,8 +740,51 @@ final class SessionIndexParsingTests: XCTestCase {
         let loaded = SessionIndexer.prepareLoadedIndex(
             SessionIndex(version: 23, entries: [claude, codex]))
 
-        XCTAssertEqual(loaded.migration, .codexMetadata)
+        XCTAssertEqual(loaded.migration, .codexAndClaudeMetadata)
         XCTAssertEqual(loaded.entries, [claude, codex])
+    }
+
+    func testV24IndexUsesTargetedClaudeMetadataMigration() {
+        let claude = SessionIndexEntry(
+            sessionId: "claude", cwd: "/Users/me/projects/orders/gateway/server",
+            provider: .claude, title: "Keep me", name: nil,
+            model: "claude-opus-4-1", inputTokens: 123,
+            userMessageCount: 2, lastGitBranch: nil,
+            fileModified: .distantPast, fileSize: 456, lastParsedSize: 456)
+
+        let loaded = SessionIndexer.prepareLoadedIndex(
+            SessionIndex(version: 24, entries: [claude]))
+
+        XCTAssertEqual(loaded.migration, .claudeMetadata)
+        XCTAssertEqual(loaded.entries, [claude])
+    }
+
+    func testTargetedClaudeMetadataMigrationPreservesAggregates() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let records = [
+            #"{"type":"last-prompt"}"#,
+            #"{"type":"attachment","cwd":"/Users/me/projects/orders-gateway-server"}"#,
+            #"{"type":"assistant","message":{"usage":{"input_tokens":999}}}"#,
+        ].joined(separator: "\n") + "\n"
+        try Data(records.utf8).write(to: url)
+        let entry = SessionIndexEntry(
+            sessionId: "6582486e-97b7-4b7a-aea2-f97d4b374c7b",
+            cwd: "/Users/me/projects/orders/gateway/server", provider: .claude,
+            title: "Existing", name: nil, model: "claude-opus-4-1",
+            inputTokens: 1234, cacheReadTokens: 567, outputTokens: 89,
+            userMessageCount: 4, turns: 3, lastGitBranch: nil,
+            fileModified: .distantPast, fileSize: Int64(records.utf8.count),
+            lastParsedSize: Int64(records.utf8.count))
+
+        let migrated = SessionIndexer.refreshingClaudeMetadata(in: entry, at: url)
+
+        XCTAssertEqual(migrated.cwd, "/Users/me/projects/orders-gateway-server")
+        XCTAssertEqual(migrated.inputTokens, entry.inputTokens)
+        XCTAssertEqual(migrated.cacheReadTokens, entry.cacheReadTokens)
+        XCTAssertEqual(migrated.outputTokens, entry.outputTokens)
+        XCTAssertEqual(migrated.lastParsedSize, entry.lastParsedSize)
     }
 
     func testTargetedCodexMetadataMigrationPreservesAggregates() throws {

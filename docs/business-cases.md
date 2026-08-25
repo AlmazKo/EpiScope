@@ -760,6 +760,32 @@ The app SHALL index incrementally and show progress while it works.
 - **THEN** the row keeps the numbers from the previous pass
 - **AND** it never blanks its title, project and cost between ticks
 
+### Requirement: Rename a session where its provider keeps the name
+
+The app SHALL write a renamed session's title into the provider's own session
+metadata, so the provider shows the new name too.
+
+#### Scenario: Renaming a Claude Code session
+- **WHEN** the user renames a session from the row's context menu
+- **THEN** the name is appended to that session's transcript as a `custom-title` record, the same record `/rename` writes
+- **AND** the row shows it at once, without waiting for the next index pass to confirm it on disk
+
+#### Scenario: Renaming a Codex session
+- **WHEN** the user renames a Codex session
+- **THEN** the name is appended to Codex's `session_index.jsonl`
+- **AND** a running Codex Desktop is asked to refetch its task list, so its own sidebar shows the new name without a restart
+
+#### Scenario: A session whose name we cannot own
+- **GIVEN** a session from a custom source — a snapshot of another machine
+- **WHEN** the row's context menu opens
+- **THEN** Rename is disabled, because the provider's file that holds the name is not on this machine
+
+#### Scenario: A session renamed by an older EpiScope
+- **GIVEN** a session carrying an alias that earlier versions kept in EpiScope only
+- **WHEN** the user renames it now
+- **THEN** the alias is dropped as part of the rename, so the row and the provider cannot disagree
+- **AND** Restore Original Title stays available for sessions that still carry one
+
 ### Requirement: Keep settings in one window with sections
 
 The app SHALL offer a settings window shaped like System Settings — a sidebar of

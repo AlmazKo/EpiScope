@@ -60,7 +60,10 @@ one-shot work that declares what it needs rather than how to run it:
   visible table, not to the full-text backfill.
 
 There is no cancellation, on purpose — see the header of `WorkScheduler.swift`.
-Do not add a private `DispatchQueue` for heavy work; add a group.
+Do not add a private `DispatchQueue` for heavy work; add a group. Fanning one
+piece of work across cores inside its own group slot is fine — `TokenChartView`
+parses the window's transcripts with `concurrentPerform` — as long as the shared
+state (its `fileCache`, the bucket array) is still only written by the group.
 
 Everything else hangs off those: `MenuBarChart` draws the status item — one
 vertical bar per live session, on its own 10 Hz main-run-loop timer (a redraw of
@@ -90,7 +93,10 @@ Break these and the product stops being what it is:
   not `/private/tmp`, which any local account can read and analysis packets are
   verbatim conversation text. Another tool's config is edited additively, with a
   backup, never on invalid JSON, and written *through* a symlink so a dotfiles
-  repo keeps owning the file (see `ClaudeHooks`).
+  repo keeps owning the file (see `ClaudeHooks`). The one write into a provider's
+  own session data is a user-initiated rename (`NativeSessionNameWriter`): one
+  appended record, under the provider's own root, never a rewrite of their
+  history.
 - **Everything under `~/.claude` and `~/.codex` is untrusted input**, including
   what we published there ourselves — any local process can rewrite it, and a
   prompt-injected agent is exactly the population this app watches. Validate an

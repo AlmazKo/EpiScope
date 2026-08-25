@@ -1238,8 +1238,8 @@ final class TokenChartView: NSView {
 
     // Bucket folding runs on the shared scan queue (WorkScheduler.scanQueue),
     // so it can't walk the transcripts alongside the other background readers.
-    // Confined to that serial queue — every read and write happens
-    // inside a scanQueue.async block.
+    // Every write happens on that serial queue; parsedFiles only ever reads it,
+    // from the worker threads of a single fold, while no write can be in flight.
     nonisolated(unsafe) private static var fileCache: [String: CachedFile] = [:]
 
     // Call when the chart-window setting changes: cached cursors have
@@ -1292,6 +1292,92 @@ final class TokenChartView: NSView {
         return out
     }
 
+    // What a parsed file needs before it can be folded, gathered in one cheap
+    // stat-only walk so the expensive part can run across cores.
+    nonisolated private struct FoldRequest {
+        let url: URL
+        let path: String
+        let mtime: Date
+        let size: Int64
+        let fallbackSessionId: String
+        let origin: FoldOrigin
+    }
+
+    // Where the file came from decides how a point is keyed: a Claude project
+    // directory supplies both the fallback cwd and the temporary classification,
+    // while Codex and custom sources carry their cwd inside the records.
+    nonisolated private enum FoldOrigin {
+        case claude(cwd: String, foldTemporary: Bool)
+        case codex(fallbackCwd: String)
+    }
+
+    // A cold fold covers every transcript touched inside the window — 923 MB
+    // here — and the files are independent, so they are parsed across cores:
+    // 2.2 s serially against 0.6 s. Only this step is parallel; fileCache and
+    // the bucket array stay owned by the scan queue, and a JSONDecoder is never
+    // shared between threads.
+    nonisolated private static func parsedFiles(
+        _ requests: [FoldRequest], notBefore windowStartEpoch: TimeInterval
+    ) -> (files: [CachedFile?], read: Int, bytes: Int64) {
+        var results = [CachedFile?](repeating: nil, count: requests.count)
+        var read = 0
+        var bytes: Int64 = 0
+        let lock = NSLock()
+        results.withUnsafeMutableBufferPointer { buffer in
+            DispatchQueue.concurrentPerform(iterations: requests.count) { index in
+                let request = requests[index]
+                autoreleasepool {
+                    // Unchanged since the last compute — no I/O at all.
+                    if let cached = fileCache[request.path],
+                       cached.parsedSize == request.size, cached.mtime == request.mtime {
+                        buffer[index] = cached
+                        return
+                    }
+                    let decoder = JSONDecoder()
+                    decoder.keyDecodingStrategy = .convertFromSnakeCase
+                    decoder.dateDecodingStrategy = .iso8601
+                    let isCodex: Bool
+                    switch request.origin {
+                    case .claude: isCodex = false
+                    case .codex: isCodex = true
+                    }
+
+                    var cached: CachedFile
+                    var from: Int64
+                    if var grown = fileCache[request.path], request.size > grown.parsedSize {
+                        // File grew — parse only the appended tail.
+                        from = grown.parsedSize
+                        grown.mtime = request.mtime
+                        cached = grown
+                    } else {
+                        // New file, or rewritten/truncated → full parse.
+                        from = 0
+                        cached = CachedFile(
+                            parsedSize: 0, mtime: request.mtime, points: [],
+                            seenRequestIds: [], codexLastUsage: nil,
+                            codexModel: nil, codexCwd: nil, codexSessionId: nil)
+                    }
+                    cached.parsedSize = isCodex
+                        ? parseCodexPoints(
+                            at: request.url, fromOffset: from, decoder: decoder,
+                            fallbackSessionId: request.fallbackSessionId,
+                            notBefore: windowStartEpoch, cache: &cached)
+                        : parseClaudePoints(
+                            at: request.url, fromOffset: from, decoder: decoder,
+                            fallbackSessionId: request.fallbackSessionId,
+                            notBefore: windowStartEpoch,
+                            seenRequestIds: &cached.seenRequestIds, into: &cached.points)
+                    buffer[index] = cached
+                    lock.lock()
+                    read += 1
+                    bytes += request.size - from
+                    lock.unlock()
+                }
+            }
+        }
+        return (results, read, bytes)
+    }
+
     static func computeBuckets(externalEntries: [SessionIndexEntry] = [],
                                completion: @escaping ([BucketData], Date) -> Void) {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -1318,20 +1404,20 @@ final class TokenChartView: NSView {
         // the demo entries keep the real ones, so the ordinary fold already
         // draws the real thing — including the nights and the gaps between
         // sessions that any synthesised version smears over.
+        let submitted = Date()
         WorkScheduler.shared.run(.init(id: "chart-buckets", priority: .interactive, deferrable: false)) {
+            let started = Date()
+            let queued = started.timeIntervalSince(submitted)
             let fm = FileManager.default
             var counts = Array(repeating: BucketData(), count: bucketCount)
             let projectDirs = (try? fm.contentsOfDirectory(
                 at: projectsDir, includingPropertiesForKeys: nil
             )) ?? []
 
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
-            decoder.dateDecodingStrategy = .iso8601
-
             let windowStartEpoch = windowStart.timeIntervalSince1970
             let windowEndEpoch = windowEnd.timeIntervalSince1970
             var visited: Set<String> = []
+            var requests: [FoldRequest] = []
             // /private/tmp and /private/var projects are sub-task scratch / e2e
             // test runs. When Show Temporary is off we still count them (they're
             // real spend) but fold them all into one grey "temporary" series so
@@ -1351,80 +1437,22 @@ final class TokenChartView: NSView {
                 guard let files = try? fm.contentsOfDirectory(at: projectDir, includingPropertiesForKeys: nil)
                 else { continue }
                 for jsonl in files where jsonl.pathExtension == "jsonl" {
-                  autoreleasepool {
-                    // Per-file pool: drain the JSON-decode temporaries from each
-                    // transcript rather than holding them all until the scan ends.
                     guard let attrs = try? fm.attributesOfItem(atPath: jsonl.path),
                           let mtime = attrs[.modificationDate] as? Date,
                           let size = (attrs[.size] as? NSNumber)?.int64Value
-                    else { return }
-                    // Nothing in this file can be newer than its
-                    // mtime → no points inside the window. Don't read
-                    // it, and let its cache entry fall out below.
-                    if mtime < windowStart { return }
-
-                    let path = jsonl.path
-                    visited.insert(path)
-
-                    // Fallback sessionId: jsonl basename matches the
-                    // session UUID. We still prefer the embedded
-                    // sessionId on the record when present.
-                    let fallbackSessionId = jsonl.deletingPathExtension().lastPathComponent
-
-                    var cached: CachedFile
-                    if let c = fileCache[path], c.parsedSize == size, c.mtime == mtime {
-                        // Unchanged since last compute — no I/O at all.
-                        cached = c
-                    } else if var c = fileCache[path], size > c.parsedSize {
-                        // File grew — parse only the appended tail. parsePoints
-                        // returns the absolute offset it parsed up to.
-                        c.parsedSize = parseClaudePoints(
-                            at: jsonl, fromOffset: c.parsedSize,
-                            decoder: decoder, fallbackSessionId: fallbackSessionId,
-                            notBefore: windowStartEpoch,
-                            seenRequestIds: &c.seenRequestIds, into: &c.points
-                        )
-                        c.mtime = mtime
-                        cached = c
-                    } else {
-                        // New file, or rewritten/truncated → full parse.
-                        var c = CachedFile(
-                            parsedSize: 0, mtime: mtime, points: [],
-                            seenRequestIds: [], codexLastUsage: nil,
-                            codexModel: nil, codexCwd: nil, codexSessionId: nil
-                        )
-                        let consumed = parseClaudePoints(
-                            at: jsonl, fromOffset: 0,
-                            decoder: decoder, fallbackSessionId: fallbackSessionId,
-                            notBefore: windowStartEpoch,
-                            seenRequestIds: &c.seenRequestIds, into: &c.points
-                        )
-                        c.parsedSize = consumed
-                        cached = c
-                    }
-
-                    // The window only ever moves forward — points that
-                    // fell off its left edge are dead weight.
-                    cached.points.removeAll { $0.ts < windowStartEpoch }
-                    fileCache[path] = cached
-
-                    for point in cached.points {
-                        guard point.ts <= windowEndEpoch else { continue }
-                        var idx = Int((point.ts - windowStartEpoch) / bucketSize)
-                        if idx < 0 { idx = 0 }
-                        if idx >= bucketCount { idx = bucketCount - 1 }
-                        // Group by the cwd the record itself carried; the
-                        // directory-derived one is only the fallback for a
-                        // record that predates the field.
-                        let key = foldTemporary ? Self.temporaryKey
-                            : (groupByDir ? (point.cwd ?? cwd) : point.sessionId)
-                        counts[idx].add(sessionId: key,
-                                        tokens: point.tokens,
-                                        cost: point.cost,
-                                        linesAdded: point.linesAdded,
-                                        linesRemoved: point.linesRemoved)
-                    }
-                  }
+                    else { continue }
+                    // Nothing in this file can be newer than its mtime → no
+                    // points inside the window. Don't read it, and let its cache
+                    // entry fall out below.
+                    if mtime < windowStart { continue }
+                    visited.insert(jsonl.path)
+                    // Fallback sessionId: jsonl basename matches the session
+                    // UUID. We still prefer the embedded sessionId on the record
+                    // when present.
+                    requests.append(FoldRequest(
+                        url: jsonl, path: jsonl.path, mtime: mtime, size: size,
+                        fallbackSessionId: jsonl.deletingPathExtension().lastPathComponent,
+                        origin: .claude(cwd: cwd, foldTemporary: foldTemporary)))
                 }
             }
 
@@ -1439,61 +1467,18 @@ final class TokenChartView: NSView {
                     guard jsonl.pathExtension == "jsonl",
                           jsonl.lastPathComponent.hasPrefix("rollout-")
                     else { continue }
-                    autoreleasepool {
-                        guard let attrs = try? fm.attributesOfItem(atPath: jsonl.path),
-                              let mtime = attrs[.modificationDate] as? Date,
-                              let size = (attrs[.size] as? NSNumber)?.int64Value,
-                              mtime >= windowStart
-                        else { return }
-
-                        let path = jsonl.path
-                        visited.insert(path)
-                        let basename = jsonl.deletingPathExtension().lastPathComponent
-                        let fallbackSessionId = basename.count >= 36
-                            ? String(basename.suffix(36)) : basename
-
-                        var cached: CachedFile
-                        if let c = fileCache[path], c.parsedSize == size, c.mtime == mtime {
-                            cached = c
-                        } else if var c = fileCache[path], size > c.parsedSize {
-                            c.parsedSize = parseCodexPoints(
-                                at: jsonl, fromOffset: c.parsedSize,
-                                decoder: decoder, fallbackSessionId: fallbackSessionId,
-                                notBefore: windowStartEpoch, cache: &c
-                            )
-                            c.mtime = mtime
-                            cached = c
-                        } else {
-                            var c = CachedFile(
-                                parsedSize: 0, mtime: mtime, points: [],
-                                seenRequestIds: [], codexLastUsage: nil,
-                                codexModel: nil, codexCwd: nil, codexSessionId: nil
-                            )
-                            c.parsedSize = parseCodexPoints(
-                                at: jsonl, fromOffset: 0,
-                                decoder: decoder, fallbackSessionId: fallbackSessionId,
-                                notBefore: windowStartEpoch, cache: &c
-                            )
-                            cached = c
-                        }
-
-                        cached.points.removeAll { $0.ts < windowStartEpoch }
-                        fileCache[path] = cached
-                        for point in cached.points where point.ts <= windowEndEpoch {
-                            var idx = Int((point.ts - windowStartEpoch) / bucketSize)
-                            if idx < 0 { idx = 0 }
-                            if idx >= bucketCount { idx = bucketCount - 1 }
-                            let cwd = point.cwd ?? cached.codexCwd ?? "Codex"
-                            let foldTemporary = !includeTemporary
-                                && (cwd.hasPrefix("/private/tmp/") || cwd.hasPrefix("/private/var/"))
-                            let key = foldTemporary ? Self.temporaryKey
-                                : (groupByDir ? cwd : point.sessionId)
-                            counts[idx].add(
-                                sessionId: key, tokens: point.tokens, cost: point.cost,
-                                linesAdded: point.linesAdded, linesRemoved: point.linesRemoved
-                            )
-                        }
-                    }
+                    guard let attrs = try? fm.attributesOfItem(atPath: jsonl.path),
+                          let mtime = attrs[.modificationDate] as? Date,
+                          let size = (attrs[.size] as? NSNumber)?.int64Value,
+                          mtime >= windowStart
+                    else { continue }
+                    visited.insert(jsonl.path)
+                    let basename = jsonl.deletingPathExtension().lastPathComponent
+                    requests.append(FoldRequest(
+                        url: jsonl, path: jsonl.path, mtime: mtime, size: size,
+                        fallbackSessionId: basename.count >= 36
+                            ? String(basename.suffix(36)) : basename,
+                        origin: .codex(fallbackCwd: "Codex")))
                 }
             }
 
@@ -1507,64 +1492,46 @@ final class TokenChartView: NSView {
                       let mtime = attrs[.modificationDate] as? Date,
                       let size = (attrs[.size] as? NSNumber)?.int64Value,
                       mtime >= windowStart else { continue }
-                let path = jsonl.path
-                guard !visited.contains(path) else { continue }
-                visited.insert(path)
+                guard !visited.contains(jsonl.path) else { continue }
+                visited.insert(jsonl.path)
+                let origin: FoldOrigin = entry.provider == .codex
+                    ? .codex(fallbackCwd: entry.cwd)
+                    : .claude(
+                        cwd: entry.cwd,
+                        foldTemporary: !includeTemporary
+                            && (entry.cwd.hasPrefix("/private/tmp/")
+                                || entry.cwd.hasPrefix("/private/var/")))
+                requests.append(FoldRequest(
+                    url: jsonl, path: jsonl.path, mtime: mtime, size: size,
+                    fallbackSessionId: entry.sessionId, origin: origin))
+            }
 
-                var cached: CachedFile
-                if let existing = fileCache[path], existing.parsedSize == size,
-                   existing.mtime == mtime {
-                    cached = existing
-                } else if var existing = fileCache[path], size > existing.parsedSize {
-                    switch entry.provider {
-                    case .claude:
-                        existing.parsedSize = parseClaudePoints(
-                            at: jsonl, fromOffset: existing.parsedSize,
-                            decoder: decoder, fallbackSessionId: entry.sessionId,
-                            notBefore: windowStartEpoch,
-                            seenRequestIds: &existing.seenRequestIds, into: &existing.points)
-                    case .codex:
-                        existing.parsedSize = parseCodexPoints(
-                            at: jsonl, fromOffset: existing.parsedSize,
-                            decoder: decoder, fallbackSessionId: entry.sessionId,
-                            notBefore: windowStartEpoch, cache: &existing)
-                    case .claudeDesktop: break
-                    }
-                    existing.mtime = mtime
-                    cached = existing
-                } else {
-                    var fresh = CachedFile(
-                        parsedSize: 0, mtime: mtime, points: [], seenRequestIds: [],
-                        codexLastUsage: nil, codexModel: nil, codexCwd: nil,
-                        codexSessionId: nil)
-                    switch entry.provider {
-                    case .claude:
-                        fresh.parsedSize = parseClaudePoints(
-                            at: jsonl, fromOffset: 0, decoder: decoder,
-                            fallbackSessionId: entry.sessionId,
-                            notBefore: windowStartEpoch,
-                            seenRequestIds: &fresh.seenRequestIds, into: &fresh.points)
-                    case .codex:
-                        fresh.parsedSize = parseCodexPoints(
-                            at: jsonl, fromOffset: 0, decoder: decoder,
-                            fallbackSessionId: entry.sessionId,
-                            notBefore: windowStartEpoch, cache: &fresh)
-                    case .claudeDesktop: break
-                    }
-                    cached = fresh
-                }
-
+            let parsed = Self.parsedFiles(requests, notBefore: windowStartEpoch)
+            for (index, request) in requests.enumerated() {
+                guard var cached = parsed.files[index] else { continue }
+                // The window only ever moves forward — points that fell off its
+                // left edge are dead weight.
                 cached.points.removeAll { $0.ts < windowStartEpoch }
-                fileCache[path] = cached
+                fileCache[request.path] = cached
                 for point in cached.points where point.ts <= windowEndEpoch {
                     var idx = Int((point.ts - windowStartEpoch) / bucketSize)
                     if idx < 0 { idx = 0 }
                     if idx >= bucketCount { idx = bucketCount - 1 }
-                    let cwd = point.cwd ?? cached.codexCwd ?? entry.cwd
-                    let foldTemporary = !includeTemporary
-                        && (cwd.hasPrefix("/private/tmp/") || cwd.hasPrefix("/private/var/"))
-                    let key = foldTemporary ? Self.temporaryKey
-                        : (groupByDir ? cwd : point.sessionId)
+                    let key: String
+                    switch request.origin {
+                    case .claude(let dirCwd, let foldTemporary):
+                        // Group by the cwd the record itself carried; the
+                        // directory-derived one is only the fallback for a
+                        // record that predates the field.
+                        key = foldTemporary ? Self.temporaryKey
+                            : (groupByDir ? (point.cwd ?? dirCwd) : point.sessionId)
+                    case .codex(let fallbackCwd):
+                        let cwd = point.cwd ?? cached.codexCwd ?? fallbackCwd
+                        let foldTemporary = !includeTemporary
+                            && (cwd.hasPrefix("/private/tmp/") || cwd.hasPrefix("/private/var/"))
+                        key = foldTemporary ? Self.temporaryKey
+                            : (groupByDir ? cwd : point.sessionId)
+                    }
                     counts[idx].add(
                         sessionId: key, tokens: point.tokens, cost: point.cost,
                         linesAdded: point.linesAdded, linesRemoved: point.linesRemoved)
@@ -1574,6 +1541,15 @@ final class TokenChartView: NSView {
             // Deleted files / files whose mtime left the window.
             fileCache = fileCache.filter { visited.contains($0.key) }
 
+            // The warm fold is milliseconds and happens on every window update;
+            // only a recompute the user can feel is worth a line.
+            let fold = -started.timeIntervalSinceNow
+            if fold + queued > 0.25 {
+                NSLog(
+                    "EpiScope chart: queued %.2fs, fold %.2fs, files %d/%d, %.1f MB read",
+                    queued, fold, parsed.read, requests.count,
+                    Double(parsed.bytes) / 1_048_576)
+            }
             DispatchQueue.main.async { completion(counts, windowEnd) }
         }
     }

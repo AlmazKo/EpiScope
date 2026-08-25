@@ -67,12 +67,6 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
     // Pending fade-out of the whole-message wash applied when jumping from search.
     private var messageWashFade: DispatchWorkItem?
     private var transcriptCurrentMatch: Int = -1
-    // Context-menu rename edits the visible title cell in place. Keep the
-    // field identity so routine live/index repaints do not overwrite text while
-    // the field editor is active.
-    private var renamingSessionId: String?
-    private weak var renamingField: NSTextField?
-
     private let outlineView = CenteredOutlineView()
     private let chartView = TokenChartView()
     private let sessionChartView = SessionUsageChartView()
@@ -1253,14 +1247,14 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
                     guard let old = kid.session, let new = fresh[old.sessionId],
                           old != new else { continue }
                     kid.kind = .session(new)
-                    if old.sessionId != renamingSessionId { dirtyNodes.append(kid) }
+                    dirtyNodes.append(kid)
                     childChanged = true
                 }
                 // The group row aggregates its children, so repaint it too.
                 if childChanged { dirtyNodes.append(node) }
             } else if let old = node.session, let new = fresh[old.sessionId], old != new {
                 node.kind = .session(new)
-                if old.sessionId != renamingSessionId { dirtyNodes.append(node) }
+                dirtyNodes.append(node)
             }
         }
         guard !dirtyNodes.isEmpty else { return }
@@ -2212,9 +2206,6 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
     private func sessionCell(for entry: SessionIndexEntry, node: OutlineNode, columnId id: NSUserInterfaceItemIdentifier) -> NSView? {
         let parked = parkedIds.contains(entry.sessionId)
         let cell = (outlineView.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? makeTextCell(id: id)
-        if cell === renamingField, renamingSessionId == entry.sessionId {
-            return cell
-        }
         cell.isEditable = false
         cell.isSelectable = false
         cell.drawsBackground = false
@@ -2939,72 +2930,43 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
     }
 
     @objc private func renameClickedSession() {
-        guard let entry = clickedSession(), outlineView.clickedRow >= 0 else {
+        guard let entry = clickedSession(), let window else {
             NSSound.beep()
             return
         }
-        let columnId = groupByDir ? ColumnID.directory : ColumnID.title
-        guard let column = outlineView.tableColumn(withIdentifier: columnId),
-              !column.isHidden,
-              let columnIndex = outlineView.tableColumns.firstIndex(of: column)
-        else {
-            NSSound.beep()
-            return
-        }
-
-        let row = outlineView.clickedRow
-        outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        guard let field = outlineView.view(
-            atColumn: columnIndex, row: row, makeIfNecessary: true) as? NSTextField
-        else {
-            NSSound.beep()
-            return
-        }
-
-        renamingSessionId = entry.sessionId
-        renamingField = field
-        field.delegate = self
+        let alert = NSAlert()
+        alert.messageText = "Rename Original Session"
+        alert.informativeText = "This changes the name stored by \(entry.sourceName), "
+            + "so it will appear there too."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
         field.stringValue = entry.displayTitle
-        field.isEditable = true
-        field.isSelectable = true
-        field.drawsBackground = true
-        field.backgroundColor = .textBackgroundColor
-        field.textColor = .textColor
-        field.focusRingType = .exterior
-        window?.makeFirstResponder(field)
-        field.selectText(nil)
+        field.placeholderString = entry.originalDisplayTitle
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            guard let self else { return }
+            do {
+                try self.indexer.renameSession(field.stringValue, entry: entry)
+                self.applyFilter(forceReorder: true)
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let window = self?.window else { return }
+                    let failure = NSAlert(error: error)
+                    failure.messageText = "Could Not Rename Session"
+                    failure.beginSheetModal(for: window)
+                }
+            }
+        }
+        DispatchQueue.main.async { field.selectText(nil) }
     }
 
     @objc private func restoreClickedSessionTitle() {
         guard let entry = clickedSession(), entry.localName != nil else { return }
         indexer.setLocalName(nil, for: entry.sessionId)
         applyFilter(forceReorder: true)
-    }
-
-    func controlTextDidEndEditing(_ notification: Notification) {
-        guard let field = notification.object as? NSTextField,
-              field === renamingField,
-              let sessionId = renamingSessionId else { return }
-        let movement = notification.userInfo?["NSTextMovement"] as? Int
-        let cancelled = movement == NSTextMovement.cancel.rawValue
-        let value = cancelled ? nil : field.stringValue
-
-        renamingSessionId = nil
-        renamingField = nil
-        field.delegate = nil
-        field.isEditable = false
-        field.isSelectable = false
-        field.drawsBackground = false
-        field.backgroundColor = .clear
-        field.focusRingType = .none
-
-        if !cancelled {
-            indexer.setLocalName(value, for: sessionId)
-        }
-        // Also restores the old text after Esc or a no-op edit. A real rename
-        // publishes through the indexer first; this pass then reapplies sorting
-        // if Title is the active sort key.
-        applyFilter(forceReorder: !cancelled)
     }
 
     // Stoppable: a session of ours that is running right now, under a pid we
@@ -3425,7 +3387,7 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(renameClickedSession) {
-            return clickedSession() != nil
+            return clickedSession().map(NativeSessionNameWriter.canRename) ?? false
         }
         if item.action == #selector(restoreClickedSessionTitle) {
             return clickedSession()?.localName != nil
@@ -3828,7 +3790,6 @@ final class MainWindowController: NSWindowController, NSOutlineViewDataSource, N
         for row in visible.location..<(visible.location + visible.length) {
             guard let node = outlineView.item(atRow: row) as? OutlineNode,
                   let sid = node.session?.sessionId else { continue }
-            if sid == renamingSessionId { continue }
             let composite = liveComposite(sid, waitingIds: waitingIds)
             if lastRenderedLive[sid] != composite {
                 lastRenderedLive[sid] = composite

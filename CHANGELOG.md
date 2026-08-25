@@ -4,6 +4,45 @@ All notable changes to EpiScope are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/); versions track the app's
 `MARKETING_VERSION` and the `vX.Y` release tags.
 
+## [0.11] — 2026-08-25
+
+### Changed
+- **A rename now changes the name the provider itself shows.** Renaming a
+  session writes the provider's own metadata — a `custom-title` record appended
+  to the Claude transcript (the record `/rename` writes), a `thread_name`
+  record appended to Codex's session index, and Claude Desktop's own title —
+  so the table and the tool that owns the session no longer disagree. A
+  running Codex Desktop is asked to refresh its task list, so its sidebar shows
+  the new name without a restart. The sheet names which app it is about to
+  write to, and Rename is unavailable for a custom source, whose file lives on
+  another machine. A session renamed by an older EpiScope drops that local
+  alias as part of the rename; *Restore Original Title* stays for the ones that
+  still carry one.
+- **Everything that reads a transcript got several times faster.** Line
+  splitting now uses `memchr` instead of stepping byte by byte: reading 924 MB
+  of in-window transcripts takes 0.92 s where it took 31 s. A full index
+  rebuild drops from ~75 s to ~9 s, and the token chart's cold fold — the
+  *Computing…* placeholder the window opens with — from 38.9 s to 2.2 s. The
+  chart then parses its files across cores, which takes that last 2.2 s to
+  0.6 s.
+
+### Fixed
+- **A resumed session could appear twice, or under the wrong project.** The
+  index now keeps exactly one entry per session id and picks the copy whose
+  last complete record is newest, rather than trusting file dates — Claude can
+  rewrite an abandoned transcript without adding any conversation to it.
+- **A project's name is read from the session itself, not guessed from its
+  directory.** The encoded directory name is ambiguous for every project whose
+  name contains a dash, which is a third of the sessions on this machine, so
+  they grouped under a truncated project. Existing entries are repaired by
+  reading one record, not by rebuilding the transcript.
+- **Launching with a session already running no longer costs a full rebuild.**
+  The first index pass could start before the saved index was read, treat every
+  session as new and re-parse gigabytes: 75 s on this machine, against 0.07 s
+  now.
+- An index that cannot be read or written now says so instead of presenting as
+  an unexplained slowdown; a healthy pass stays quiet.
+
 ## [0.10] — 2026-08-24
 
 ### Added

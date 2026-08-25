@@ -16,6 +16,24 @@ nonisolated enum JSONLReader {
     // every 1 s tick, for as long as the writer keeps appending to it.
     static let maxLineBytes = 8 << 20
 
+    // `Data.firstIndex(of:)` walks the bytes through Collection machinery, one
+    // subscript at a time. That is what capped every transcript walk at ~30 MB/s
+    // — the chart's 900 MB fold spent 31 s finding newlines before a single
+    // record was decoded. memchr does the same search in the raw buffer.
+    static func newlineIndex(in data: Data, from start: Data.Index) -> Data.Index? {
+        guard start < data.endIndex else { return nil }
+        let offset = data.distance(from: data.startIndex, to: start)
+        let found: Int? = data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard let base = bytes.baseAddress, bytes.count > offset else { return nil }
+            let hit = memchr(base + offset, 0x0a, bytes.count - offset)
+            guard let hit else { return nil }
+            return UnsafePointer<UInt8>(hit.assumingMemoryBound(to: UInt8.self)) - base
+        }
+        guard let found else { return nil }
+        return data.index(data.startIndex, offsetBy: found)
+    }
+
     // Reads only the first complete record. Metadata migrations use this to
     // refresh provider provenance without turning an additive index-format
     // change into a full transcript rebuild.
@@ -27,12 +45,55 @@ nonisolated enum JSONLReader {
         while buffer.count <= maxLineBytes,
               let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty {
             buffer.append(chunk)
-            if let newline = buffer.firstIndex(of: 0x0a) {
+            if let newline = newlineIndex(in: buffer, from: buffer.startIndex) {
                 let line = Data(buffer[..<newline])
                 return line.isEmpty || line.count > maxLineBytes ? nil : line
             }
         }
         return buffer.isEmpty || buffer.count > maxLineBytes ? nil : buffer
+    }
+
+    // Reads a bounded prefix until the first complete record accepted by
+    // `predicate`. Provider metadata is usually a few records from the head,
+    // but not necessarily the very first one. Keeping this separate from
+    // `stream` lets one-time cache migrations stop immediately instead of
+    // walking multi-gigabyte transcript bodies.
+    static func firstLine(
+        at url: URL,
+        maxBytes: Int = 16 << 20,
+        chunkSize: Int = 64 << 10,
+        matching predicate: (Data) -> Bool
+    ) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+
+        var buffer = Data()
+        var bytesRead = 0
+        var skippingLongLine = false
+        while bytesRead < maxBytes,
+              let chunk = try? handle.read(upToCount: min(chunkSize, maxBytes - bytesRead)),
+              !chunk.isEmpty {
+            bytesRead += chunk.count
+            buffer.append(chunk)
+            var index = buffer.startIndex
+            while let newline = newlineIndex(in: buffer, from: index) {
+                let after = buffer.index(after: newline)
+                let line = buffer[index..<newline]
+                if skippingLongLine {
+                    skippingLongLine = false
+                } else if !line.isEmpty, line.count <= maxLineBytes {
+                    let data = Data(line)
+                    if predicate(data) { return data }
+                }
+                index = after
+            }
+            buffer = index < buffer.endIndex ? Data(buffer[index...]) : Data()
+            if buffer.count > maxLineBytes {
+                buffer.removeAll(keepingCapacity: true)
+                skippingLongLine = true
+            }
+        }
+        return nil
     }
 
     static func stream(at url: URL, from offset: Int64 = 0,
@@ -52,7 +113,7 @@ nonisolated enum JSONLReader {
             }
             buf.append(chunk)
             var idx = buf.startIndex
-            while let nl = buf[idx...].firstIndex(of: 0x0a) {
+            while let nl = newlineIndex(in: buf, from: idx) {
                 let after = buf.index(after: nl)
                 let line = buf[idx..<nl]
                 if skipping {

@@ -383,7 +383,9 @@ nonisolated struct SessionIndex: Codable, Sendable {
     // also owns copied user messages and line changes.
     // 24: Codex Desktop provenance separates user tasks from internal
     // subagents and identifies projectless scratch directories.
-    static let currentVersion = 24
+    // 25: Claude cwd comes only from transcript records; the lossy project-dir
+    // decoding is never allowed to replace an already authoritative value.
+    static let currentVersion = 25
 
     var version: Int = SessionIndex.currentVersion
     var entries: [SessionIndexEntry] = []
@@ -393,6 +395,45 @@ nonisolated struct SessionIndex: Codable, Sendable {
     // contains activity newer than the handoff, presenting it as Cleared would
     // hide a real live/finished run. A small tolerance covers final hook lines
     // written on either side of the new transcript's creation.
+    nonisolated static func indexedBySessionId(
+        _ entries: [SessionIndexEntry]
+    ) -> [String: SessionIndexEntry] {
+        Dictionary(entries.map { ($0.sessionId, $0) }) { existing, candidate in
+            preferred(candidate, over: existing) ? candidate : existing
+        }
+    }
+
+    nonisolated static func deduplicatedBySessionId(
+        _ entries: [SessionIndexEntry]
+    ) -> [SessionIndexEntry] {
+        let preferredById = indexedBySessionId(entries)
+        guard preferredById.count != entries.count else { return entries }
+        var emitted = Set<String>()
+        return entries.compactMap { entry in
+            guard emitted.insert(entry.sessionId).inserted else { return nil }
+            return preferredById[entry.sessionId]
+        }
+    }
+
+    // A deterministic fallback for already-built/cache entries. Physical
+    // Claude duplicates are selected from their actual transcript timestamps
+    // before they reach this helper; these extra keys make malformed legacy
+    // caches total and stable rather than dependent on directory enumeration.
+    nonisolated private static func preferred(
+        _ candidate: SessionIndexEntry, over existing: SessionIndexEntry
+    ) -> Bool {
+        if candidate.lastActivity != existing.lastActivity {
+            return candidate.lastActivity > existing.lastActivity
+        }
+        if candidate.lastParsedSize != existing.lastParsedSize {
+            return candidate.lastParsedSize > existing.lastParsedSize
+        }
+        if candidate.fileSize != existing.fileSize {
+            return candidate.fileSize > existing.fileSize
+        }
+        return (candidate.transcriptPath ?? "") > (existing.transcriptPath ?? "")
+    }
+
     nonisolated static func effectiveClearedSessionIds(
         in entries: [SessionIndexEntry]
     ) -> Set<String> {
@@ -413,7 +454,7 @@ nonisolated struct SessionIndex: Codable, Sendable {
             }
         }
 
-        let byId = Dictionary(uniqueKeysWithValues: entries.map { ($0.sessionId, $0) })
+        let byId = indexedBySessionId(entries)
         var result = missingHandoff.subtracting(latestHandoff.keys)
         result.formUnion(latestHandoff.compactMap { previous, handoff in
             guard let old = byId[previous] else { return previous }
@@ -470,6 +511,10 @@ final class SessionIndexer {
         // v23 already contains every aggregate used by v24. Only the first
         // Codex session_meta record is needed for Desktop/subagent provenance.
         case codexMetadata
+        // v24 aggregates are current, but Claude paths need to be recovered
+        // from an early transcript record after lossy shallow decoding.
+        case claudeMetadata
+        case codexAndClaudeMetadata
         case rebuildAll
     }
 
@@ -501,6 +546,10 @@ final class SessionIndexer {
     // from rebuildShallow on the serial index group, so no locking is needed.
     nonisolated(unsafe) private static var cwdDecodeCache: [String: (cwd: String, isTemp: Bool)] = [:]
     nonisolated(unsafe) private static var dirListCache: [String: (mtime: Date, jsonls: [URL])] = [:]
+    // Last complete record's timestamp per physical transcript, for the tail
+    // reads that resolve a duplicate session id. Same ownership as above.
+    nonisolated(unsafe) private static var recordTimestampCache:
+        [String: (size: Int64, mtime: Date, stamp: Date?)] = [:]
     // Stored, not computed through SessionProvider.watchRoot on each access:
     // jsonlPath and insideProjects run per entry, and watchRoot rebuilds the
     // home URL every time.
@@ -531,6 +580,13 @@ final class SessionIndexer {
     private var ticksSinceScan = 0
     private static let safetyScanTicks = 30   // ~30 s
     private var reindexing = false
+    // Set by start(), once the on-disk cache is loaded. The monitor's first
+    // live-session callback reaches kickReindex() while AppDelegate is still
+    // wiring things up — that pass would see an empty `entries`, stub every
+    // transcript and re-parse all of them from byte zero, and start()'s own
+    // kick would then be dropped by the `reindexing` guard. So a launch with
+    // any live session at all cost a full rebuild instead of a stat-only pass.
+    private var started = false
     // A decodable older index is safe to display while its semantics are
     // rebuilt, but not safe to use as the next scan's cache.
     private var rebuildFromProvisionalCache = false
@@ -555,6 +611,7 @@ final class SessionIndexer {
             return
         }
         loadFromDisk()
+        started = true
         if !entries.isEmpty { publish() }
         sourceObserver = NotificationCenter.default.addObserver(
             forName: .sessionSourcesChanged, object: nil, queue: .main
@@ -662,6 +719,35 @@ final class SessionIndexer {
         publish()
     }
 
+    // Persist the name in the provider's own session metadata, then mirror it
+    // into the current snapshot immediately. The next shallow pass verifies
+    // the disk state; publishing first keeps a manual rename from feeling like
+    // another background-index operation.
+    func renameSession(_ raw: String, entry: SessionIndexEntry) throws {
+        guard entries.contains(where: { $0.sessionId == entry.sessionId }) else {
+            throw NativeSessionNameWriter.RenameError.missingSession
+        }
+        let value = try NativeSessionNameWriter.rename(raw, entry: entry)
+        // A legacy EpiScope-only alias must not mask the provider name we just
+        // changed. Keep the store for old installs' Restore action, but clear
+        // this session as part of the successful native rename.
+        SessionNameStore.shared.setName(nil, for: entry.sessionId)
+        for index in entries.indices where entries[index].sessionId == entry.sessionId {
+            entries[index].localName = nil
+            switch entries[index].provider {
+            case .claude, .codex:
+                entries[index].name = value
+            case .claudeDesktop:
+                entries[index].title = value
+            }
+        }
+        indexDirty = true
+        maybeSaveIndex()
+        publish()
+        projectsDirty = true
+        kickReindex()
+    }
+
     // A pass over the transcripts is done. That also releases the background
     // scans held while it ran (the full-text backfill, the limit estimate) —
     // they were what turned launch into a four-way race for the same files.
@@ -676,7 +762,9 @@ final class SessionIndexer {
         // start() left the staged fleet alive until the window opened and
         // resume() kicked a real pass straight over it.
         if DemoFleet.isEnabled { return }
-        guard !paused, !reindexing else { return }
+        // Before start() the cache is still on disk, and scanning without it
+        // means one full rebuild instead of a stat-only pass.
+        guard started, !paused, !reindexing else { return }
         reindexing = true
         let provisional = rebuildFromProvisionalCache
         rebuildFromProvisionalCache = false
@@ -693,7 +781,10 @@ final class SessionIndexer {
             // stubs with only filesystem metadata populated.
             let (allEntries, stubIds, codexPaths) = Self.rebuildShallow(
                 cache: cached, roots: roots, localNames: localNames,
-                refreshCodexMetadata: migration == .codexMetadata)
+                refreshCodexMetadata: migration == .codexMetadata
+                    || migration == .codexAndClaudeMetadata,
+                refreshClaudeMetadata: migration == .claudeMetadata
+                    || migration == .codexAndClaudeMetadata)
             let shallowSeconds = Date().timeIntervalSince(passStarted)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -711,7 +802,7 @@ final class SessionIndexer {
             }
             guard !stubIds.isEmpty else {
                 Self.logIndexPass(
-                    mode: migration == .codexMetadata ? "migration" : "warm",
+                    mode: migration == .none ? "warm" : "migration",
                     entries: allEntries.count, scanned: 0,
                     shallow: shallowSeconds, heads: 0, deep: 0, forks: 0,
                     total: Date().timeIntervalSince(passStarted))
@@ -877,9 +968,24 @@ final class SessionIndexer {
         // seconds-since-2001, every cached mtime would mismatch, and
         // each launch would deep-scan everything from scratch.
         dec.dateDecodingStrategy = .millisecondsSince1970
-        guard let data = try? Data(contentsOf: Self.indexURL),
-              let idx = try? dec.decode(SessionIndex.self, from: data) else { return }
+        guard let data = try? Data(contentsOf: Self.indexURL) else {
+            NSLog("EpiScope cache: no file at %@", Self.indexURL.path)
+            return
+        }
+        let idx: SessionIndex
+        do {
+            idx = try dec.decode(SessionIndex.self, from: data)
+        } catch {
+            // A silent return here means every transcript is re-parsed from
+            // byte zero on this and every later launch — which presents as an
+            // unexplained slowdown rather than as a cache problem.
+            NSLog("EpiScope cache: decode failed (%d bytes): %@",
+                  data.count, String(describing: error))
+            return
+        }
         let loaded = Self.prepareLoadedIndex(idx)
+        NSLog("EpiScope cache: version %d, %d entries, migration %@",
+              idx.version, idx.entries.count, String(describing: loaded.migration))
         let localNames = SessionNameStore.shared.names
         entries = loaded.entries.map { entry in
             var entry = entry
@@ -896,17 +1002,24 @@ final class SessionIndexer {
     // disappear during the upgrade.
     nonisolated static func prepareLoadedIndex(_ idx: SessionIndex)
         -> (entries: [SessionIndexEntry], migration: CacheMigration) {
+        // Older builds could persist two physical Claude transcripts carrying
+        // the same globally unique session id. Collapse them before the cache
+        // is ever published, including when no migration is otherwise needed.
+        let deduplicated = SessionIndex.deduplicatedBySessionId(idx.entries)
         guard idx.version != SessionIndex.currentVersion else {
-            return (idx.entries, .none)
+            return (deduplicated, .none)
         }
-        // v24 added only Codex Desktop/subagent provenance. Those values all
-        // live in the first session_meta record, so retaining v23's aggregate
-        // counters and byte cursors is exact. Re-reading ~one line per Codex
-        // rollout replaces a multi-gigabyte all-provider rebuild.
+        // v24 added only Codex Desktop/subagent provenance. v25 repairs Claude
+        // cwd from an early record. Both migrations retain aggregate counters
+        // and byte cursors, reading only bounded provider metadata instead of
+        // rebuilding multi-gigabyte transcript bodies.
         if idx.version == 23 {
-            return (idx.entries, .codexMetadata)
+            return (deduplicated, .codexAndClaudeMetadata)
         }
-        var entries = idx.entries
+        if idx.version == 24 {
+            return (deduplicated, .claudeMetadata)
+        }
+        var entries = deduplicated
         // Optional fields let the immediately previous cache decode. Infer only
         // its provisional presentation state; the pass itself ignores every
         // cached counter and rebuilds from byte zero before replacing it.
@@ -924,8 +1037,17 @@ final class SessionIndexer {
     nonisolated private static func saveToDisk(_ idx: SessionIndex) {
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .millisecondsSince1970
-        guard let data = try? enc.encode(idx) else { return }
-        try? data.write(to: indexURL, options: .atomic)
+        guard let data = try? enc.encode(idx) else {
+            NSLog("EpiScope cache: encode failed for %d entries", idx.entries.count)
+            return
+        }
+        do {
+            try data.write(to: indexURL, options: .atomic)
+        } catch {
+            // A cache that never lands means the next launch deep-scans
+            // everything again.
+            NSLog("EpiScope cache: save failed: %@", String(describing: error))
+        }
     }
 
     // MARK: - Background rebuild
@@ -953,13 +1075,239 @@ final class SessionIndexer {
             && entry.lastParsedSize == entry.fileSize
     }
 
+    nonisolated struct ClaudeTranscriptCandidate: Sendable {
+        let sessionId: String
+        let cwd: String
+        let url: URL
+        let fileModified: Date
+        let createdAt: Date?
+        let fileSize: Int64
+    }
+
+    // A resumed Claude session can leave the same globally unique session id
+    // under two encoded project directories. Only duplicate groups pay for a
+    // bounded tail read; ordinary shallow passes remain stat-only. Record time
+    // is authoritative, while mtime is merely the last-resort fallback because
+    // Claude can rewrite an abandoned transcript without new conversation.
+    nonisolated private static func preferredClaudeCandidate(
+        in candidates: [ClaudeTranscriptCandidate],
+        cacheByPath: [String: SessionIndexEntry]
+    ) -> ClaudeTranscriptCandidate? {
+        guard candidates.count > 1 else { return candidates.first }
+        let scored = candidates.map { candidate in
+            let cached = cacheByPath[candidate.url.path]
+            // A completed exact-path cache already owns the authoritative
+            // record timestamp. Reuse it so unchanged duplicate groups stay
+            // stat-only too; read a bounded tail only for cold/changed files.
+            let cachedActivity = cached.flatMap { entry in
+                isFullyCached(entry, mtime: candidate.fileModified, size: candidate.fileSize)
+                    ? entry.lastRecordAt : nil
+            }
+            let activity = cachedActivity
+                ?? memoizedRecordTimestamp(for: candidate)
+                ?? cached?.lastRecordAt
+                ?? candidate.fileModified
+            return (candidate: candidate, activity: activity)
+        }
+        return scored.sorted { lhs, rhs in
+            if lhs.activity != rhs.activity { return lhs.activity > rhs.activity }
+            if lhs.candidate.fileSize != rhs.candidate.fileSize {
+                return lhs.candidate.fileSize > rhs.candidate.fileSize
+            }
+            if lhs.candidate.fileModified != rhs.candidate.fileModified {
+                return lhs.candidate.fileModified > rhs.candidate.fileModified
+            }
+            return lhs.candidate.url.path > rhs.candidate.url.path
+        }.first?.candidate
+    }
+
+    // The losing copy of a duplicate group never reaches `entries`, so it can
+    // never be answered from the entry cache — without this memo its tail was
+    // re-read on every 1 s pass. Keyed by (path, size, mtime): an appended file
+    // is read again, an untouched one never is.
+    nonisolated private static func memoizedRecordTimestamp(
+        for candidate: ClaudeTranscriptCandidate
+    ) -> Date? {
+        if let hit = recordTimestampCache[candidate.url.path],
+           hit.size == candidate.fileSize, hit.mtime == candidate.fileModified {
+            return hit.stamp
+        }
+        // A record longer than the cheap tail (a pasted file, a huge tool
+        // result) leaves no complete line in it — only then pay for the full
+        // maximum line length.
+        let stamp = lastCompleteRecordTimestamp(at: candidate.url)
+            ?? lastCompleteRecordTimestamp(at: candidate.url, maxBytes: JSONLReader.maxLineBytes)
+        recordTimestampCache[candidate.url.path] =
+            (candidate.fileSize, candidate.fileModified, stamp)
+        return stamp
+    }
+
+    // Inspect only complete records from a bounded tail, matching
+    // JSONLReader.stream's cursor semantics. A partial line being appended must
+    // not make one physical copy appear newer before it is indexable. The
+    // default tail is sized for a record, not for the longest line Claude may
+    // ever write: on a 66 MB transcript 256 KB costs 0.6 ms against 2.9 ms for
+    // the 8 MB cap, and this runs per duplicate on every pass.
+    nonisolated static func lastCompleteRecordTimestamp(
+        at url: URL, maxBytes: Int = 256 << 10
+    ) -> Date? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let total = try? handle.seekToEnd(), total > 0 else { return nil }
+        let count = min(total, UInt64(maxBytes))
+        let start = total - count
+        try? handle.seek(toOffset: start)
+        guard var data = try? handle.readToEnd(), !data.isEmpty else { return nil }
+
+        if start > 0 {
+            guard let newline = data.firstIndex(of: 0x0a) else { return nil }
+            data = Data(data[data.index(after: newline)...])
+        }
+        if data.last == 0x0a {
+            data = Data(data.dropLast())
+        } else {
+            guard let newline = data.lastIndex(of: 0x0a) else { return nil }
+            data = Data(data[..<newline])
+        }
+        // Walk complete lines backwards. The newest record almost always
+        // carries a timestamp, so splitting the whole tail into lines first
+        // would allocate thousands of them to look at one.
+        var upper = data.endIndex
+        while upper > data.startIndex {
+            let lower = data[..<upper].lastIndex(of: 0x0a).map(data.index(after:))
+                ?? data.startIndex
+            let line = data[lower..<upper]
+            if !line.isEmpty,
+               let value = newerTimestamp(nil, in: Data(line), key: recordTimestampSig),
+               let date = parseTimestamp(value) {
+                return date
+            }
+            guard lower > data.startIndex else { break }
+            upper = data.index(before: lower)
+        }
+        return nil
+    }
+
+    // Build exactly one Claude entry per logical session. Cache reuse is
+    // deliberately path-aware: a byte cursor and accumulated counters are
+    // meaningful only for the physical file they were parsed from.
+    nonisolated static func buildClaudeEntries(
+        candidates: [ClaudeTranscriptCandidate], cache: [SessionIndexEntry],
+        refreshClaudeMetadata: Bool = false
+    ) -> (entries: [SessionIndexEntry], stubIds: Set<String>) {
+        let claudeCache = cache.filter { $0.provider == .claude && !$0.isExternalSource }
+        let cacheById = SessionIndex.indexedBySessionId(claudeCache)
+        let cacheByPath = Dictionary(claudeCache.compactMap { entry in
+            entry.transcriptPath.map { ($0, entry) }
+        }) { existing, candidate in
+            candidate.lastActivity > existing.lastActivity ? candidate : existing
+        }
+
+        var entries: [SessionIndexEntry] = []
+        var stubIds = Set<String>()
+        var diag = ClaudeShallowDiagnostics()
+        for group in Dictionary(grouping: candidates, by: \.sessionId).values {
+            guard let candidate = preferredClaudeCandidate(
+                in: group, cacheByPath: cacheByPath
+            ) else { continue }
+            if group.count > 1 { diag.duplicateGroups += 1 }
+            // Pathless entries exist only in old caches. Reusing one is safe
+            // when there is one physical candidate; duplicates must start at
+            // byte zero because there is no proof which file owns the cursor.
+            let cached = cacheByPath[candidate.url.path]
+                ?? (group.count == 1 ? cacheById[candidate.sessionId].flatMap {
+                    $0.transcriptPath == nil ? $0 : nil
+                } : nil)
+
+            if var cached,
+               isFullyCached(cached, mtime: candidate.fileModified, size: candidate.fileSize) {
+                if refreshClaudeMetadata {
+                    cached = refreshingClaudeMetadata(in: cached, at: candidate.url)
+                }
+                cached.transcriptPath = candidate.url.path
+                entries.append(cached)
+                diag.warm += 1
+                continue
+            }
+            diag.note(cached: cached, candidate: candidate)
+            if var cached, cached.fileSize <= candidate.fileSize,
+               cached.lastParsedSize == cached.fileSize {
+                if refreshClaudeMetadata {
+                    cached = refreshingClaudeMetadata(in: cached, at: candidate.url)
+                }
+                cached.transcriptPath = candidate.url.path
+                cached.fileSize = candidate.fileSize
+                cached.fileModified = candidate.fileModified
+                entries.append(cached)
+                stubIds.insert(candidate.sessionId)
+                continue
+            }
+            entries.append(SessionIndexEntry(
+                sessionId: candidate.sessionId,
+                cwd: candidate.cwd,
+                provider: .claude,
+                title: nil, name: nil, model: nil,
+                sourceID: "builtin.claude", sourceName: "Claude Code",
+                transcriptPath: candidate.url.path,
+                userMessageCount: 0,
+                lastGitBranch: nil,
+                fileModified: candidate.fileModified,
+                startedAt: candidate.createdAt,
+                fileSize: candidate.fileSize,
+                lastParsedSize: 0
+            ))
+            stubIds.insert(candidate.sessionId)
+        }
+        diag.log(candidates: candidates.count, cache: claudeCache.count)
+        return (entries, stubIds)
+    }
+
+    // Why a shallow pass re-parses. Every miss is one deep scan, so the
+    // breakdown says whether it is the file that changed, the cache that never
+    // had the entry, or the entry's own cursor that is behind.
+    nonisolated private struct ClaudeShallowDiagnostics {
+        var warm = 0
+        var duplicateGroups = 0
+        var noCacheEntry = 0
+        var mtimeDiffers = 0
+        var sizeDiffers = 0
+        var cursorBehind = 0
+
+        mutating func note(
+            cached: SessionIndexEntry?, candidate: ClaudeTranscriptCandidate
+        ) {
+            guard let cached else {
+                noCacheEntry += 1
+                return
+            }
+            if cached.fileSize != candidate.fileSize { sizeDiffers += 1 }
+            else if !sameTimestamp(cached.fileModified, candidate.fileModified) {
+                mtimeDiffers += 1
+            }
+            if cached.lastParsedSize != cached.fileSize { cursorBehind += 1 }
+        }
+
+        // A live session grows every second, so that miss is expected and stays
+        // silent. What deserves a line is a structural miss — the cache had no
+        // entry, or the file's mtime moved under one — and any mass re-parse.
+        func log(candidates: Int, cache: Int) {
+            let structural = noCacheEntry + mtimeDiffers
+            let misses = structural + sizeDiffers + cursorBehind
+            guard structural > 0 || misses * 4 > candidates else { return }
+            NSLog(
+                "EpiScope shallow[claude]: files %d, cache %d, warm %d, dupeGroups %d; "
+                    + "re-parse: noEntry %d, size %d, mtime %d, cursor %d",
+                candidates, cache, warm, duplicateGroups,
+                noCacheEntry, sizeDiffers, mtimeDiffers, cursorBehind)
+        }
+    }
+
     nonisolated private static func rebuildShallow(
         cache: [SessionIndexEntry], roots: [SessionIndexRoot], localNames: [String: String],
-        refreshCodexMetadata: Bool = false
+        refreshCodexMetadata: Bool = false,
+        refreshClaudeMetadata: Bool = false
     ) -> (entries: [SessionIndexEntry], stubIds: Set<String>, codexPaths: [String: URL]) {
-        let cacheBySessionId: [String: SessionIndexEntry] = Dictionary(
-            uniqueKeysWithValues: cache.map { ($0.sessionId, $0) }
-        )
+        let cacheBySessionId = SessionIndex.indexedBySessionId(cache)
         let fm = FileManager.default
         var found: [SessionIndexEntry] = []
         var stubIds: Set<String> = []
@@ -971,6 +1319,9 @@ final class SessionIndexer {
         let codexDesktop = codexDesktopCatalog()
 
         // Claude — ~/.claude/projects/<encoded-cwd>/<sessionId>.jsonl.
+        // Discover first, then resolve duplicate physical files before a
+        // cached byte cursor is allowed near either one.
+        var claudeCandidates: [ClaudeTranscriptCandidate] = []
         if let projectDirs = try? fm.contentsOfDirectory(at: projectsDir, includingPropertiesForKeys: nil) {
             for projectDir in projectDirs {
                 let encodedCwd = projectDir.lastPathComponent
@@ -1013,43 +1364,22 @@ final class SessionIndexer {
                           let mtime = attrs[.modificationDate] as? Date,
                           let size = (attrs[.size] as? NSNumber)?.int64Value
                     else { continue }
-                    let createdAt = attrs[.creationDate] as? Date
-                    let cached = cacheBySessionId[sessionId]
-
-                    if let c = cached, isFullyCached(c, mtime: mtime, size: size) {
-                        // Fully cached — no parse needed at all.
-                        found.append(c)
-                        continue
-                    }
-                    if var c = cached, c.fileSize <= size, c.lastParsedSize == c.fileSize {
-                        // Partial cache hit: file only grew, and the
-                        // cursor is at the previous EOF. Carry totals
-                        // over, deepScan will fold the tail bytes only.
-                        c.fileSize = size
-                        c.fileModified = mtime
-                        found.append(c)
-                        stubIds.insert(sessionId)
-                        continue
-                    }
-                    // Fresh / unrecoverable cache → full scan from 0.
-                    found.append(SessionIndexEntry(
+                    claudeCandidates.append(ClaudeTranscriptCandidate(
                         sessionId: sessionId,
                         cwd: cwd,
-                        provider: .claude,
-                        title: nil, name: nil, model: nil,
-                        sourceID: "builtin.claude", sourceName: "Claude Code",
-                        transcriptPath: jsonl.path,
-                        userMessageCount: 0,
-                        lastGitBranch: nil,
+                        url: jsonl,
                         fileModified: mtime,
-                        startedAt: createdAt,
-                        fileSize: size,
-                        lastParsedSize: 0
+                        createdAt: attrs[.creationDate] as? Date,
+                        fileSize: size
                     ))
-                    stubIds.insert(sessionId)
                 }
             }
         }
+        let claude = buildClaudeEntries(
+            candidates: claudeCandidates, cache: cache,
+            refreshClaudeMetadata: refreshClaudeMetadata)
+        found.append(contentsOf: claude.entries)
+        stubIds.formUnion(claude.stubIds)
 
         // Codex — cwd lives inside session_meta, so a fresh stub
         // can only show the sessionId + last activity until deepScan
@@ -1172,7 +1502,8 @@ final class SessionIndexer {
 
         let external = scanExternalRoots(
             roots.filter(\.external), cacheBySessionId: cacheBySessionId,
-            claimedSessionIDs: Set(found.map(\.sessionId)), includeTemporary: includeTemporary)
+            claimedSessionIDs: Set(found.map(\.sessionId)), includeTemporary: includeTemporary,
+            refreshClaudeMetadata: refreshClaudeMetadata)
         found.append(contentsOf: external.entries)
         stubIds.formUnion(external.stubIds)
         codexPaths.merge(external.filePaths) { current, _ in current }
@@ -1187,6 +1518,20 @@ final class SessionIndexer {
         }
         for index in found.indices {
             found[index].localName = localNames[found[index].sessionId]
+        }
+        // Session ids are global across providers and custom roots. Built-in
+        // Claude duplicates are resolved path-aware above; this final guard
+        // keeps a stale/custom collision from reaching Dictionary consumers
+        // or producing duplicate rows while preserving the newest entry.
+        found = SessionIndex.deduplicatedBySessionId(found)
+        // Deep-scan ids name a session, so a collapsed collision could leave an
+        // id pointing at the *other* source's entry: the pass would re-parse a
+        // finished transcript on every tick, and the dropped stub would never
+        // get its cursor written, so it would come back as a stub next time.
+        let survivors = Dictionary(found.map { ($0.sessionId, $0) }) { current, _ in current }
+        stubIds = stubIds.filter { id in
+            guard let entry = survivors[id] else { return false }
+            return entry.lastParsedSize != entry.fileSize
         }
         found.sort { $0.lastActivity > $1.lastActivity }
         return (found, stubIds, codexPaths)
@@ -1244,7 +1589,8 @@ final class SessionIndexer {
         _ roots: [SessionIndexRoot],
         cacheBySessionId: [String: SessionIndexEntry],
         claimedSessionIDs: Set<String>,
-        includeTemporary: Bool
+        includeTemporary: Bool,
+        refreshClaudeMetadata: Bool
     ) -> ExternalScanResult {
         let fm = FileManager.default
         var result = ExternalScanResult()
@@ -1255,6 +1601,9 @@ final class SessionIndexer {
             guard var cached = cacheBySessionId[id], cached.sourceID == root.sourceID,
                   isFullyCached(cached, mtime: mtime, size: size)
             else { return nil }
+            if refreshClaudeMetadata, root.provider == .claude {
+                cached = refreshingClaudeMetadata(in: cached, at: path)
+            }
             cached.sourceName = root.sourceName
             cached.transcriptPath = path.path
             return cached
@@ -1288,6 +1637,9 @@ final class SessionIndexer {
                         var entry: SessionIndexEntry
                         if var cached = cacheBySessionId[id], cached.sourceID == root.sourceID,
                            cached.fileSize <= size, cached.lastParsedSize == cached.fileSize {
+                            if refreshClaudeMetadata {
+                                cached = refreshingClaudeMetadata(in: cached, at: jsonl)
+                            }
                             cached.fileSize = size
                             cached.fileModified = mtime
                             cached.sourceName = root.sourceName
@@ -1843,6 +2195,34 @@ final class SessionIndexer {
 
     // MARK: - Codex scanner
 
+    nonisolated private struct ClaudeContextRecord: Decodable {
+        let cwd: String?
+    }
+
+    // Targeted v24 -> v25 migration. Claude's project directory name cannot
+    // distinguish path separators from literal dashes, while early transcript
+    // records carry the exact cwd. Refresh only that value and keep every
+    // aggregate/cursor untouched.
+    nonisolated static func refreshingClaudeMetadata(
+        in entry: SessionIndexEntry, at url: URL
+    ) -> SessionIndexEntry {
+        let cwdSig = "\"cwd\":".data(using: .utf8)!
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let line = JSONLReader.firstLine(at: url, matching: { line in
+            guard line.range(of: cwdSig) != nil,
+                  let record = try? decoder.decode(ClaudeContextRecord.self, from: line),
+                  let cwd = record.cwd else { return false }
+            return !cwd.isEmpty
+        }),
+        let record = try? decoder.decode(ClaudeContextRecord.self, from: line),
+        let cwd = record.cwd, !cwd.isEmpty else { return entry }
+
+        var out = entry
+        out.cwd = cwd
+        return out
+    }
+
     nonisolated private struct CodexFileStats {
         var lastRecordAt: String?
         var cwd: String?
@@ -2296,6 +2676,8 @@ final class SessionIndexer {
     ) -> UsageFoldResult {
         var stats = seed
         var forkRecords: [String: ForkUsage]? = collectForkUsage ? [:] : nil
+        // Set once the transcript itself has stated the cwd in this fold.
+        var cwdFromTranscript = false
 
         let assistantSig = "\"type\":\"assistant\"".data(using: .utf8)!
         let userSig = "\"type\":\"user\"".data(using: .utf8)!
@@ -2307,6 +2689,7 @@ final class SessionIndexer {
         let clearStartSig = "SessionStart:clear".data(using: .utf8)!
         let patchSig = "\"structuredPatch\"".data(using: .utf8)!
         let effortSetSig = "Set effort level to ".data(using: .utf8)!
+        let cwdSig = "\"cwd\":".data(using: .utf8)!
 
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -2324,6 +2707,20 @@ final class SessionIndexer {
         _ = JSONLReader.stream(at: url, from: offset) { lineData in
             stats.lastRecordAt = Self.newerTimestamp(stats.lastRecordAt, in: lineData,
                                                      key: Self.recordTimestampSig)
+            // cwd is present on several Claude record types (attachments and
+            // user messages included), not only assistant responses. Capture
+            // it before the type-specific early returns below — but only once
+            // per fold: `"cwd":` is on nearly every record, so decoding each of
+            // them whole to re-read a value that never changes was a measurable
+            // tax on every scanned byte. The seed carries the decoded directory
+            // name, which is a guess, so the first record that states the cwd
+            // still wins over it.
+            if !cwdFromTranscript, lineData.range(of: cwdSig) != nil,
+               let context = try? decoder.decode(ClaudeContextRecord.self, from: lineData),
+               let cwd = context.cwd, !cwd.isEmpty {
+                stats.cwd = cwd
+                cwdFromTranscript = true
+            }
             // Per-session effort override (command output). Latest wins.
             if lineData.range(of: effortSetSig) != nil,
                let s = String(data: lineData, encoding: .utf8),
@@ -2444,7 +2841,10 @@ final class SessionIndexer {
             }
             if let e = rec.entrypoint, !e.isEmpty { stats.entrypoint = e }
             if let m = rec.message?.model { stats.model = m }
-            if let c = rec.cwd, !c.isEmpty { stats.cwd = c }
+            if !cwdFromTranscript, let c = rec.cwd, !c.isEmpty {
+                stats.cwd = c
+                cwdFromTranscript = true
+            }
 
             let alreadyCounted: Bool
             if let rid = rec.requestId {
